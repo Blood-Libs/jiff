@@ -1,0 +1,539 @@
+/// Fast O(1) Proleptic Gregorian calendar algorithms (Neri-Schneider epoch day conversion,
+/// Falk Hüffner / Ben Joffe branchless leap year check), `Weekday`, and ISO 8601 `ISOWeekDate`.
+/// All functions in this module are pure, loop-free, and zero-allocation.
+namespace jiff
+
+/// Minimum supported Gregorian / ISO 8601 proleptic year (`-9999`).
+pub const YEAR_MIN: i16 = -9999i16
+/// Maximum supported Gregorian / ISO 8601 proleptic year (`9999`).
+pub const YEAR_MAX: i16 = 9999i16
+
+/// Minimum supported Unix epoch day (`-9999-01-01`).
+pub const EPOCH_DAY_MIN: i32 = -4_371_587i32
+/// Maximum supported Unix epoch day (`9999-12-31`).
+pub const EPOCH_DAY_MAX: i32 = 2_932_896i32
+
+/// Time unit conversion constants.
+pub const DAYS_PER_WEEK: i64 = 7i64
+pub const HOURS_PER_DAY: i64 = 24i64
+pub const MINS_PER_HOUR: i64 = 60i64
+pub const MINS_PER_DAY: i64 = 1_440i64
+pub const SECS_PER_MIN: i64 = 60i64
+pub const SECS_PER_HOUR: i64 = 3_600i64
+pub const SECS_PER_DAY: i64 = 86_400i64
+pub const SECS_PER_WEEK: i64 = 604_800i64
+pub const MILLIS_PER_SEC: i64 = 1_000i64
+pub const MILLIS_PER_DAY: i64 = 86_400_000i64
+pub const MICROS_PER_MILLI: i64 = 1_000i64
+pub const MICROS_PER_SEC: i64 = 1_000_000i64
+pub const MICROS_PER_DAY: i64 = 86_400_000_000i64
+pub const NANOS_PER_MICRO: i64 = 1_000i64
+pub const NANOS_PER_MILLI: i64 = 1_000_000i64
+pub const NANOS_PER_SEC: i64 = 1_000_000_000i64
+pub const NANOS_PER_MIN: i64 = 60_000_000_000i64
+pub const NANOS_PER_HOUR: i64 = 3_600_000_000_000i64
+pub const NANOS_PER_DAY: i64 = 86_400_000_000_000i64
+pub const NANOS_PER_WEEK: i64 = 604_800_000_000_000i64
+pub const NANOS_PER_SEC_I32: i32 = 1_000_000_000i32
+pub const NANOS_PER_MILLI_I32: i32 = 1_000_000i32
+pub const NANOS_PER_MICRO_I32: i32 = 1_000i32
+pub const SECS_PER_DAY_I32: i32 = 86_400i32
+
+/// Euclidean division for `i64` with positive divisor `d > 0`.
+@inline
+priv fn div_euclid_i64(a: i64, d: i64) -> i64 {
+    let q: i64 = a / d
+    let r: i64 = a % d
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Euclidean remainder for `i64` with positive divisor `d > 0`, always in `0..d`.
+@inline
+priv fn rem_euclid_i64(a: i64, d: i64) -> i64 {
+    let r: i64 = a % d
+    if r < 0i64 { r + d } else { r }
+}
+
+/// Euclidean division for `i32` with positive divisor `d > 0`.
+@inline
+priv fn div_euclid_i32(a: i32, d: i32) -> i32 {
+    let q: i32 = a / d
+    let r: i32 = a % d
+    if r < 0i32 { q - 1i32 } else { q }
+}
+
+/// Euclidean remainder for `i32` with positive divisor `d > 0`, always in `0..d`.
+@inline
+priv fn rem_euclid_i32(a: i32, d: i32) -> i32 {
+    let r: i32 = a % d
+    if r < 0i32 { r + d } else { r }
+}
+
+/// Day of the week, ordered Monday (`1`) through Sunday (`7`) per ISO 8601.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+/// 1-indexed ISO 8601 weekday number (`Monday = 1` .. `Sunday = 7`).
+@inline
+pub fn Weekday.to_monday_one_offset(w: Weekday) -> i8 {
+    match w {
+        .Monday => 1i8,
+        .Tuesday => 2i8,
+        .Wednesday => 3i8,
+        .Thursday => 4i8,
+        .Friday => 5i8,
+        .Saturday => 6i8,
+        .Sunday => 7i8,
+    }
+}
+
+/// 0-indexed Monday-based weekday number (`Monday = 0` .. `Sunday = 6`).
+@inline
+pub fn Weekday.to_monday_zero_offset(w: Weekday) -> i8 {
+    w.to_monday_one_offset() - 1i8
+}
+
+/// 0-indexed Sunday-based weekday number (`Sunday = 0`, `Monday = 1` .. `Saturday = 6`).
+@inline
+pub fn Weekday.to_sunday_zero_offset(w: Weekday) -> i8 {
+    match w {
+        .Sunday => 0i8,
+        .Monday => 1i8,
+        .Tuesday => 2i8,
+        .Wednesday => 3i8,
+        .Thursday => 4i8,
+        .Friday => 5i8,
+        .Saturday => 6i8,
+    }
+}
+
+/// 1-indexed Sunday-based weekday number (`Sunday = 1` .. `Saturday = 7`).
+@inline
+pub fn Weekday.to_sunday_one_offset(w: Weekday) -> i8 {
+    w.to_sunday_zero_offset() + 1i8
+}
+
+/// Construct a `Weekday` from ISO 8601 1-indexed offset (`1 = Monday` .. `7 = Sunday`).
+@inline
+pub fn Weekday.from_monday_one_offset(offset: i8) -> Weekday fails { Error } {
+    match offset {
+        1i8 => .Monday,
+        2i8 => .Tuesday,
+        3i8 => .Wednesday,
+        4i8 => .Thursday,
+        5i8 => .Friday,
+        6i8 => .Saturday,
+        7i8 => .Sunday,
+        _ => fail .OutOfRange { what: .Weekday, value: offset.to_i64() },
+    }
+}
+
+/// Construct a `Weekday` from 0-indexed Monday offset (`0 = Monday` .. `6 = Sunday`).
+@inline
+pub fn Weekday.from_monday_zero_offset(offset: i8) -> Weekday fails { Error } {
+    if offset < 0i8 || offset > 6i8 {
+        fail .OutOfRange { what: .Weekday, value: offset.to_i64() }
+    }
+    Weekday.from_monday_one_offset(offset + 1i8)?
+}
+
+/// Construct a `Weekday` from 0-indexed Sunday offset (`0 = Sunday` .. `6 = Saturday`).
+@inline
+pub fn Weekday.from_sunday_zero_offset(offset: i8) -> Weekday fails { Error } {
+    match offset {
+        0i8 => .Sunday,
+        1i8 => .Monday,
+        2i8 => .Tuesday,
+        3i8 => .Wednesday,
+        4i8 => .Thursday,
+        5i8 => .Friday,
+        6i8 => .Saturday,
+        _ => fail .OutOfRange { what: .Weekday, value: offset.to_i64() },
+    }
+}
+
+/// Construct a `Weekday` from 1-indexed Sunday offset (`1 = Sunday` .. `7 = Saturday`).
+@inline
+pub fn Weekday.from_sunday_one_offset(offset: i8) -> Weekday fails { Error } {
+    if offset < 1i8 || offset > 7i8 {
+        fail .OutOfRange { what: .Weekday, value: offset.to_i64() }
+    }
+    Weekday.from_sunday_zero_offset(offset - 1i8)?
+}
+
+/// Unchecked internal helper mapping `0..=6` (Monday=0) to `Weekday`.
+@inline
+priv fn weekday_from_mon0(idx: i32) -> Weekday {
+    match idx {
+        0i32 => .Monday,
+        1i32 => .Tuesday,
+        2i32 => .Wednesday,
+        3i32 => .Thursday,
+        4i32 => .Friday,
+        5i32 => .Saturday,
+        _ => .Sunday,
+    }
+}
+
+/// Next day of the week (wraps Sunday -> Monday).
+@inline
+pub fn Weekday.next(w: Weekday) -> Weekday {
+    weekday_from_mon0((w.to_monday_zero_offset().to_i32() + 1i32) % 7i32)
+}
+
+/// Previous day of the week (wraps Monday -> Sunday).
+@inline
+pub fn Weekday.previous(w: Weekday) -> Weekday {
+    weekday_from_mon0((w.to_monday_zero_offset().to_i32() + 6i32) % 7i32)
+}
+
+/// Number of days from `other` forward to `w` in `0..=6`.
+@inline
+pub fn Weekday.since(w: Weekday, other: Weekday) -> i8 {
+    rem_euclid_i32(
+        w.to_monday_zero_offset().to_i32() - other.to_monday_zero_offset().to_i32(),
+        7i32,
+    ).to_i8()
+}
+
+/// Number of days from `w` forward to `other` in `0..=6`.
+@inline
+pub fn Weekday.until(w: Weekday, other: Weekday) -> i8 {
+    other.since(w)
+}
+
+/// Advance `w` by `days` (wrapping modulo 7; negative values step backward).
+@inline
+pub fn Weekday.wrapping_add(w: Weekday, days: i64) -> Weekday {
+    let shift: i64 = rem_euclid_i64(days, 7i64)
+    let idx: i32 = (w.to_monday_zero_offset().to_i32() + shift.to_i32()) % 7i32
+    weekday_from_mon0(idx)
+}
+
+/// Step `w` backward by `days` (wrapping modulo 7).
+@inline
+pub fn Weekday.wrapping_sub(w: Weekday, days: i64) -> Weekday {
+    let shift: i64 = rem_euclid_i64(days, 7i64)
+    let idx: i32 = (w.to_monday_zero_offset().to_i32() + 7i32 - shift.to_i32()) % 7i32
+    weekday_from_mon0(idx)
+}
+
+/// Abbreviated English weekday name (`"Mon"`..`"Sun"`).
+@inline
+pub fn Weekday.short_name(w: Weekday) -> str {
+    match w {
+        .Monday => "Mon",
+        .Tuesday => "Tue",
+        .Wednesday => "Wed",
+        .Thursday => "Thu",
+        .Friday => "Fri",
+        .Saturday => "Sat",
+        .Sunday => "Sun",
+    }
+}
+
+/// Full English weekday name (`"Monday"`..`"Sunday"`).
+@inline
+pub fn Weekday.long_name(w: Weekday) -> str {
+    match w {
+        .Monday => "Monday",
+        .Tuesday => "Tuesday",
+        .Wednesday => "Wednesday",
+        .Thursday => "Thursday",
+        .Friday => "Friday",
+        .Saturday => "Saturday",
+        .Sunday => "Sunday",
+    }
+}
+
+// --- O(1) Proleptic Gregorian Calendar Math ---
+
+/// Returns `true` iff `year` is a leap year in the proleptic Gregorian calendar.
+/// Uses Falk Hüffner / Ben Joffe's branchless O(1) check shifted by 82×400-year cycles.
+@inline
+@overflow(wrap)
+pub fn is_leap_year(year: i16) -> bool {
+    let shifted: u32 = (year.to_i32() + 32_800i32).to_u32()
+    ((shifted * 1_073_750_999u32) & 3_221_352_463u32) <= 126_976u32
+}
+
+/// Returns the number of days in `year` (`365` or `366`).
+@inline
+pub fn days_in_year(year: i16) -> i16 {
+    if is_leap_year(year) { 366i16 } else { 365i16 }
+}
+
+/// Returns the number of days in `(year, month)` for `month in 1..=12` (returns `0` if invalid).
+@inline
+pub fn days_in_month(year: i16, month: i8) -> i8 {
+    if month < 1i8 || month > 12i8 {
+        return 0i8
+    }
+    if month == 2i8 {
+        if is_leap_year(year) { 29i8 } else { 28i8 }
+    } else {
+        (30i8 | (month ^ (month >> 3i8)))
+    }
+}
+
+/// Cumulative days before each 1-indexed month in a non-leap year.
+priv const CUM_DAYS_NO_LEAP: [i16; 13] = [
+    0i16, 0i16, 31i16, 59i16, 90i16, 120i16, 151i16, 181i16, 212i16, 243i16, 273i16, 304i16, 334i16,
+]
+
+/// Cumulative days before each 1-indexed month in a leap year.
+priv const CUM_DAYS_LEAP: [i16; 13] = [
+    0i16, 0i16, 31i16, 60i16, 91i16, 121i16, 152i16, 182i16, 213i16, 244i16, 274i16, 305i16, 335i16,
+]
+
+/// O(1) 1-indexed ordinal day of the year (`1..=366`) for a valid `(year, month, day)`.
+@inline
+pub fn day_of_year(year: i16, month: i8, day: i8) -> i16 {
+    let idx: u64 = std.num.clamp(month.to_i64(), 0i64, 12i64).to_u64()
+    let base: i16 = if is_leap_year(year) {
+        CUM_DAYS_LEAP[idx]
+    } else {
+        CUM_DAYS_NO_LEAP[idx]
+    }
+    base + day.to_i16()
+}
+
+/// O(1) branchless Neri-Schneider conversion from proleptic Gregorian `(year, month, day)`
+/// to signed Unix epoch days (`1970-01-01 == 0`). Valid across the full `-9999..=9999` range.
+@inline
+pub fn date_to_epoch_days(year: i16, month: i8, day: i8) -> i32 {
+    // Shift by s = 82 four-hundred-year cycles so Y and N are strictly positive without wrapping.
+    let k: i64 = 12_699_422i64
+    let l: i64 = 32_800i64
+    let j: i64 = if month <= 2i8 { 1i64 } else { 0i64 }
+    let y: i64 = year.to_i64() + l - j
+    let m: i64 = if month <= 2i8 { month.to_i64() + 12i64 } else { month.to_i64() }
+    let d: i64 = day.to_i64() - 1i64
+    let c: i64 = y / 100i64
+
+    let y_star: i64 = (1461i64 * y) / 4i64 - c + c / 4i64
+    let m_star: i64 = (979i64 * m - 2919i64) / 32i64
+    let n: i64 = y_star + m_star + d
+    (n - k).to_i32()
+}
+
+/// Internal unchecked O(1) Neri-Schneider inverse from epoch days (`EPOCH_DAY_MIN..=EPOCH_DAY_MAX`) to `(year, month, day)`.
+@inline
+priv fn epoch_days_to_ymd_unchecked(days: i32) -> (i16, i8, i8) {
+    let k: i64 = 12_699_422i64
+    let l: i64 = 32_800i64
+    let n: u64 = (days.to_i64() + k).to_u64()
+
+    let n1: u64 = 4u64 * n + 3u64
+    let c: u64 = n1 / 146_097u64
+    let nc: u64 = (n1 % 146_097u64) / 4u64
+
+    let n2: u64 = 4u64 * nc + 3u64
+    let p2: u64 = 2_939_745u64 * n2
+    let z: u64 = p2 >> 32u64
+    let ny: u64 = ((p2 & 0xffff_ffffu64) / 2_939_745u64) >> 2u64
+    let y: u64 = 100u64 * c + z
+
+    let n3: u64 = 2141u64 * ny + 197_913u64
+    let m: u64 = n3 >> 16u64
+    let d: u64 = (n3 & 0xffffu64) / 2141u64
+
+    let j: bool = ny >= 306u64
+    let year: i16 = (y.to_i64() - l + (if j { 1i64 } else { 0i64 })).to_i16()
+    let month: i8 = (if j { m - 12u64 } else { m }).to_i8()
+    let day: i8 = (d + 1u64).to_i8()
+    (year, month, day)
+}
+
+/// O(1) Neri-Schneider conversion from Unix epoch days (`-4_371_587..=2_932_896`) to `Date`.
+@inline
+pub fn epoch_days_to_date(days: i32) -> Date fails { Error } {
+    if days < EPOCH_DAY_MIN || days > EPOCH_DAY_MAX {
+        fail .OutOfRange { what: .EpochDays, value: days.to_i64() }
+    }
+    let (year, month, day) = epoch_days_to_ymd_unchecked(days)
+    Date { year, month, day }
+}
+
+/// O(1) weekday directly from Unix epoch days (`1970-01-01` = epoch day `0` = Thursday).
+@inline
+pub fn weekday_from_epoch_days(days: i32) -> Weekday {
+    // 1970-01-01 is Thursday (Monday-zero offset = 3).
+    let idx: i32 = rem_euclid_i32(days + 3i32, 7i32)
+    weekday_from_mon0(idx)
+}
+
+/// O(1) weekday from proleptic Gregorian `(year, month, day)`.
+@inline
+pub fn weekday_from_ymd(year: i16, month: i8, day: i8) -> Weekday {
+    weekday_from_epoch_days(date_to_epoch_days(year, month, day))
+}
+
+/// Returns `true` iff `year` is a "long" ISO 8601 week year (53 weeks instead of 52).
+/// A Gregorian year has 53 ISO weeks iff Dec 31 falls on Thursday, or it is a leap year ending on Friday.
+@inline
+pub fn is_long_iso_week_year(year: i16) -> bool {
+    let wd: Weekday = weekday_from_ymd(year, 12i8, 31i8)
+    wd is .Thursday || (is_leap_year(year) && wd is .Friday)
+}
+
+/// Total number of ISO 8601 weeks in `year` (`52` or `53`).
+@inline
+pub fn weeks_in_year(year: i16) -> i8 {
+    if is_long_iso_week_year(year) { 53i8 } else { 52i8 }
+}
+
+// --- ISO 8601 Week Date ---
+
+/// An ISO 8601 week date `(year, week, weekday)` with bijective conversion to/from `Date`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ISOWeekDate {
+    /// ISO week-numbering year (`-9999..=9999`).
+    pub year: i16,
+    /// ISO week number (`1..=53`, with `53` valid only in long years).
+    pub week: i8,
+    /// Day of the ISO week (`Monday = 1` .. `Sunday = 7`).
+    pub weekday: Weekday,
+}
+
+/// Minimum representable ISO week date (`-9999-W01-1`, equal to `-9999-01-01`).
+pub const ISO_WEEK_DATE_MIN: ISOWeekDate = ISOWeekDate {
+    year: -9999i16,
+    week: 1i8,
+    weekday: .Monday,
+}
+
+/// Maximum representable ISO week date (`9999-W52-5`, equal to `9999-12-31`).
+pub const ISO_WEEK_DATE_MAX: ISOWeekDate = ISOWeekDate {
+    year: 9999i16,
+    week: 52i8,
+    weekday: .Friday,
+}
+
+/// Zero ISO week date (`0000-W01-1`, equal to `0000-01-03`).
+pub const ISO_WEEK_DATE_ZERO: ISOWeekDate = ISOWeekDate {
+    year: 0i16,
+    week: 1i8,
+    weekday: .Monday,
+}
+
+impl std.Default for ISOWeekDate {
+    @inline
+    fn default() -> Self {
+        ISO_WEEK_DATE_ZERO
+    }
+}
+
+/// Construct a validated `ISOWeekDate`.
+@inline
+pub fn ISOWeekDate.new(year: i16, week: i8, weekday: Weekday) -> ISOWeekDate fails { Error } {
+    if year < YEAR_MIN || year > YEAR_MAX {
+        fail .OutOfRange { what: .IsoYear, value: year.to_i64() }
+    }
+    if week < 1i8 || week > 53i8 {
+        fail .OutOfRange { what: .IsoWeek, value: week.to_i64() }
+    }
+    if week == 53i8 && !is_long_iso_week_year(year) {
+        fail .OutOfRange { what: .IsoWeek, value: 53i64 }
+    }
+    // 9999-12-31 is 9999-W52-5 (Friday); Saturday and Sunday would overflow Date::MAX.
+    if year == YEAR_MAX && week == 52i8 && weekday.to_monday_one_offset() > 5i8 {
+        fail .OutOfRange { what: .Weekday, value: weekday.to_monday_one_offset().to_i64() }
+    }
+    ISOWeekDate { year, week, weekday }
+}
+
+/// Infallibly convert a valid proleptic Gregorian `Date` into its `ISOWeekDate`.
+@inline
+pub fn ISOWeekDate.from_date(d: Date) -> ISOWeekDate {
+    let doy: i16 = day_of_year(d.year, d.month, d.day)
+    let wd: Weekday = weekday_from_ymd(d.year, d.month, d.day)
+    let wd_one: i16 = wd.to_monday_one_offset().to_i16()
+    let thursday: i16 = doy + 4i16 - wd_one
+    let week: i8 = ((thursday + 6i16) / 7i16).to_i8()
+    if week >= 1i8 && week <= 52i8 {
+        ISOWeekDate { year: d.year, week, weekday: wd }
+    } else if week == 0i8 {
+        let prev_year: i16 = d.year - 1i16
+        ISOWeekDate { year: prev_year, week: weeks_in_year(prev_year), weekday: wd }
+    } else if is_long_iso_week_year(d.year) {
+        ISOWeekDate { year: d.year, week, weekday: wd }
+    } else {
+        ISOWeekDate { year: d.year + 1i16, week: 1i8, weekday: wd }
+    }
+}
+
+/// Infallibly convert an `ISOWeekDate` to its proleptic Gregorian `Date`.
+@inline
+pub fn ISOWeekDate.to_date(w: ISOWeekDate) -> Date {
+    // Jan 4 is always in ISO week 1 of `w.year`.
+    let jan4_days: i32 = date_to_epoch_days(w.year, 1i8, 4i8)
+    let jan4_mon0: i32 = weekday_from_epoch_days(jan4_days).to_monday_zero_offset().to_i32()
+    let week1_mon: i32 = jan4_days - jan4_mon0
+    let target_days: i32 = week1_mon + (w.week.to_i32() - 1i32) * 7i32 + w.weekday.to_monday_zero_offset().to_i32()
+    let (year, month, day) = epoch_days_to_ymd_unchecked(target_days)
+    Date { year, month, day }
+}
+
+/// Total number of ISO weeks (`52` or `53`) in `w.year`.
+@inline
+pub fn ISOWeekDate.weeks_in_year(w: ISOWeekDate) -> i8 {
+    weeks_in_year(w.year)
+}
+
+/// True iff `w.year` is a 53-week ISO long year.
+@inline
+pub fn ISOWeekDate.in_long_year(w: ISOWeekDate) -> bool {
+    is_long_iso_week_year(w.year)
+}
+
+/// First day (Monday) of `w`'s ISO week.
+@inline
+pub fn ISOWeekDate.first_of_week(w: ISOWeekDate) -> ISOWeekDate {
+    ISOWeekDate { year: w.year, week: w.week, weekday: .Monday }
+}
+
+/// Last day (Sunday) of `w`'s ISO week (fails on `9999-W52` since `9999-W52-7` exceeds `Date.MAX`).
+@inline
+pub fn ISOWeekDate.last_of_week(w: ISOWeekDate) -> ISOWeekDate fails { Error } {
+    ISOWeekDate.new(w.year, w.week, .Sunday)?
+}
+
+/// Next ISO week date.
+@inline
+pub fn ISOWeekDate.tomorrow(w: ISOWeekDate) -> ISOWeekDate fails { Error } {
+    if w.year == YEAR_MAX && w.week == 52i8 && w.weekday is .Friday {
+        fail .OutOfRange { what: .IsoYear, value: 10_000i64 }
+    }
+    if w.weekday is .Sunday {
+        if w.week >= 52i8 && w.week == weeks_in_year(w.year) {
+            return ISOWeekDate { year: w.year + 1i16, week: 1i8, weekday: .Monday }
+        }
+        return ISOWeekDate { year: w.year, week: w.week + 1i8, weekday: .Monday }
+    }
+    ISOWeekDate { year: w.year, week: w.week, weekday: w.weekday.next() }
+}
+
+/// Previous ISO week date.
+@inline
+pub fn ISOWeekDate.yesterday(w: ISOWeekDate) -> ISOWeekDate fails { Error } {
+    if w.weekday is .Monday {
+        if w.week == 1i8 {
+            if w.year == YEAR_MIN {
+                fail .OutOfRange { what: .IsoYear, value: -10_000i64 }
+            }
+            let prev: i16 = w.year - 1i16
+            return ISOWeekDate { year: prev, week: weeks_in_year(prev), weekday: .Sunday }
+        }
+        return ISOWeekDate { year: w.year, week: w.week - 1i8, weekday: .Sunday }
+    }
+    ISOWeekDate { year: w.year, week: w.week, weekday: w.weekday.previous() }
+}

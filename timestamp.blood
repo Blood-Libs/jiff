@@ -1,0 +1,544 @@
+/// Exact nanosecond physical instants (`Timestamp`) and 96-bit signed durations (`SignedDuration`).
+/// Both types are `@derive(Copy, Eq, Ord, Hash)` with sign-consistent `(secs, nanos)` representation
+/// matching `BurntSushi/jiff` semantics.
+namespace jiff
+
+/// Minimum supported `Timestamp` second (`-9999-01-02T01:59:59Z`, guaranteed convertible with `Offset.MIN`).
+pub const TIMESTAMP_MIN_SECS: i64 = -377_705_023_201i64
+/// Maximum supported `Timestamp` second (`9999-12-30T22:00:00.999999999Z`, guaranteed convertible with `Offset.MAX`).
+pub const TIMESTAMP_MAX_SECS: i64 = 253_402_207_200i64
+
+/// Minimum supported `Timestamp` millisecond.
+pub const TIMESTAMP_MIN_MILLIS: i64 = -377_705_023_201_000i64
+/// Maximum supported `Timestamp` millisecond.
+pub const TIMESTAMP_MAX_MILLIS: i64 = 253_402_207_200_999i64
+
+/// Minimum supported `Timestamp` microsecond.
+pub const TIMESTAMP_MIN_MICROS: i64 = -377_705_023_201_000_000i64
+/// Maximum supported `Timestamp` microsecond.
+pub const TIMESTAMP_MAX_MICROS: i64 = 253_402_207_200_999_999i64
+
+// --- SignedDuration ---
+
+/// A signed 96-bit nanosecond physical duration `{ secs: i64, nanos: i32 }`.
+/// Invariant: `-999_999_999 <= nanos <= 999_999_999`, and `secs` and `nanos` never have opposite signs.
+@derive(Copy, Eq, Ord, Hash)
+pub struct SignedDuration {
+    /// Whole seconds component.
+    pub secs: i64,
+    /// Subsecond nanoseconds component (`-999_999_999..=999_999_999`), matching the sign of `secs`.
+    pub nanos: i32,
+}
+
+/// Zero duration (`0s`).
+pub const SIGNED_DURATION_ZERO: SignedDuration = SignedDuration { secs: 0i64, nanos: 0i32 }
+/// Minimum `SignedDuration` (`i64::MIN` seconds, `-999_999_999` nanoseconds).
+pub const SIGNED_DURATION_MIN: SignedDuration = SignedDuration { secs: std.i64.MIN, nanos: -999_999_999i32 }
+/// Maximum `SignedDuration` (`i64::MAX` seconds, `+999_999_999` nanoseconds).
+pub const SIGNED_DURATION_MAX: SignedDuration = SignedDuration { secs: std.i64.MAX, nanos: 999_999_999i32 }
+
+impl std.Default for SignedDuration {
+    @inline
+    fn default() -> Self {
+        SIGNED_DURATION_ZERO
+    }
+}
+
+/// Zero duration constant constructor.
+@inline
+pub fn SignedDuration.zero() -> SignedDuration {
+    SIGNED_DURATION_ZERO
+}
+
+/// Minimum duration constant constructor.
+@inline
+pub fn SignedDuration.min_value() -> SignedDuration {
+    SIGNED_DURATION_MIN
+}
+
+/// Maximum duration constant constructor.
+@inline
+pub fn SignedDuration.max_value() -> SignedDuration {
+    SIGNED_DURATION_MAX
+}
+
+/// Construct a normalized `SignedDuration` from `(secs, nanos)`, carrying overflowed nanoseconds into `secs`.
+/// Fails with `Error.Overflow` if the normalized second count exceeds `i64`.
+pub fn SignedDuration.new(secs: i64, nanos: i32) -> SignedDuration fails { Error } {
+    let carry: i64 = (nanos / NANOS_PER_SEC_I32).to_i64()
+    let rem_n: i32 = nanos % NANOS_PER_SEC_I32
+    let s: i64 = secs.checked_add(carry) catch { std.Overflow {} => fail .Overflow }
+    if s > 0i64 && rem_n < 0i32 {
+        SignedDuration { secs: s - 1i64, nanos: rem_n + NANOS_PER_SEC_I32 }
+    } else if s < 0i64 && rem_n > 0i32 {
+        SignedDuration { secs: s + 1i64, nanos: rem_n - NANOS_PER_SEC_I32 }
+    } else {
+        SignedDuration { secs: s, nanos: rem_n }
+    }
+}
+
+/// Internal constructor from floor-second `secs` and non-negative `0 <= civil_nanos < 1_000_000_000`.
+@inline
+priv fn duration_from_floor_secs_nanos(secs: i64, civil_nanos: i32) -> SignedDuration {
+    if secs < 0i64 && civil_nanos > 0i32 {
+        SignedDuration { secs: secs + 1i64, nanos: civil_nanos - NANOS_PER_SEC_I32 }
+    } else {
+        SignedDuration { secs, nanos: civil_nanos }
+    }
+}
+
+/// Construct a `SignedDuration` from whole seconds.
+@inline
+pub fn SignedDuration.from_secs(secs: i64) -> SignedDuration {
+    SignedDuration { secs, nanos: 0i32 }
+}
+
+/// Construct a `SignedDuration` from whole milliseconds.
+@inline
+pub fn SignedDuration.from_millis(millis: i64) -> SignedDuration {
+    SignedDuration {
+        secs: millis / MILLIS_PER_SEC,
+        nanos: (millis % MILLIS_PER_SEC).to_i32() * NANOS_PER_MILLI_I32,
+    }
+}
+
+/// Construct a `SignedDuration` from whole microseconds.
+@inline
+pub fn SignedDuration.from_micros(micros: i64) -> SignedDuration {
+    SignedDuration {
+        secs: micros / MICROS_PER_SEC,
+        nanos: (micros % MICROS_PER_SEC).to_i32() * NANOS_PER_MICRO_I32,
+    }
+}
+
+/// Construct a `SignedDuration` from whole nanoseconds.
+@inline
+pub fn SignedDuration.from_nanos(nanos: i64) -> SignedDuration {
+    SignedDuration {
+        secs: nanos / NANOS_PER_SEC,
+        nanos: (nanos % NANOS_PER_SEC).to_i32(),
+    }
+}
+
+/// Construct a `SignedDuration` from whole minutes (checked).
+@inline
+pub fn SignedDuration.from_mins(mins: i64) -> SignedDuration fails { Error } {
+    let secs: i64 = mins.checked_mul(SECS_PER_MIN) catch { std.Overflow {} => fail .Overflow }
+    SignedDuration { secs, nanos: 0i32 }
+}
+
+/// Construct a `SignedDuration` from whole hours (checked).
+@inline
+pub fn SignedDuration.from_hours(hours: i64) -> SignedDuration fails { Error } {
+    let secs: i64 = hours.checked_mul(SECS_PER_HOUR) catch { std.Overflow {} => fail .Overflow }
+    SignedDuration { secs, nanos: 0i32 }
+}
+
+@inline
+pub fn SignedDuration.as_secs(d: SignedDuration) -> i64 {
+    d.secs
+}
+
+@inline
+pub fn SignedDuration.subsec_nanos(d: SignedDuration) -> i32 {
+    d.nanos
+}
+
+@inline
+pub fn SignedDuration.subsec_millis(d: SignedDuration) -> i32 {
+    d.nanos / NANOS_PER_MILLI_I32
+}
+
+@inline
+pub fn SignedDuration.subsec_micros(d: SignedDuration) -> i32 {
+    d.nanos / NANOS_PER_MICRO_I32
+}
+
+/// Total whole milliseconds (truncated toward zero); fails on `i64` overflow.
+@inline
+pub fn SignedDuration.as_millis(d: SignedDuration) -> i64 fails { Error } {
+    let s: i64 = d.secs.checked_mul(MILLIS_PER_SEC) catch { std.Overflow {} => fail .Overflow }
+    s.checked_add(d.subsec_millis().to_i64()) catch { std.Overflow {} => fail .Overflow }
+}
+
+/// Total whole microseconds (truncated toward zero); fails on `i64` overflow.
+@inline
+pub fn SignedDuration.as_micros(d: SignedDuration) -> i64 fails { Error } {
+    let s: i64 = d.secs.checked_mul(MICROS_PER_SEC) catch { std.Overflow {} => fail .Overflow }
+    s.checked_add(d.subsec_micros().to_i64()) catch { std.Overflow {} => fail .Overflow }
+}
+
+/// Total whole nanoseconds; fails if magnitude exceeds `i64` (~±292 years).
+@inline
+pub fn SignedDuration.as_nanos(d: SignedDuration) -> i64 fails { Error } {
+    let s: i64 = d.secs.checked_mul(NANOS_PER_SEC) catch { std.Overflow {} => fail .Overflow }
+    s.checked_add(d.nanos.to_i64()) catch { std.Overflow {} => fail .Overflow }
+}
+
+/// Convert `d` to floating-point seconds.
+@inline
+pub fn SignedDuration.as_secs_f64(d: SignedDuration) -> f64 {
+    d.secs.to_f64() + (d.nanos.to_f64() / 1_000_000_000.0f64)
+}
+
+@inline
+pub fn SignedDuration.is_zero(d: SignedDuration) -> bool {
+    d.secs == 0i64 && d.nanos == 0i32
+}
+
+@inline
+pub fn SignedDuration.is_positive(d: SignedDuration) -> bool {
+    d.secs > 0i64 || d.nanos > 0i32
+}
+
+@inline
+pub fn SignedDuration.is_negative(d: SignedDuration) -> bool {
+    d.secs < 0i64 || d.nanos < 0i32
+}
+
+@inline
+pub fn SignedDuration.signum(d: SignedDuration) -> i8 {
+    if d.is_positive() {
+        1i8
+    } else if d.is_negative() {
+        -1i8
+    } else {
+        0i8
+    }
+}
+
+/// Checked negation (`-d`); fails only if `d.secs == std.i64.MIN`.
+@inline
+pub fn SignedDuration.checked_neg(d: SignedDuration) -> SignedDuration fails { Error } {
+    if d.secs == std.i64.MIN {
+        fail .Overflow
+    }
+    SignedDuration { secs: -d.secs, nanos: -d.nanos }
+}
+
+/// Alias for `checked_neg`.
+@inline
+pub fn SignedDuration.neg(d: SignedDuration) -> SignedDuration fails { Error } {
+    d.checked_neg()?
+}
+
+/// Checked absolute value; fails only if `d.secs == std.i64.MIN`.
+@inline
+pub fn SignedDuration.abs(d: SignedDuration) -> SignedDuration fails { Error } {
+    if d.is_negative() {
+        d.checked_neg()?
+    } else {
+        d
+    }
+}
+
+/// Checked addition of two `SignedDuration` values.
+pub fn SignedDuration.checked_add(a: SignedDuration, b: SignedDuration) -> SignedDuration fails { Error } {
+    let secs: i64 = a.secs.checked_add(b.secs) catch { std.Overflow {} => fail .Overflow }
+    let nanos: i32 = a.nanos + b.nanos
+    if nanos >= NANOS_PER_SEC_I32 {
+        let s2: i64 = secs.checked_add(1i64) catch { std.Overflow {} => fail .Overflow }
+        return SignedDuration.new(s2, nanos - NANOS_PER_SEC_I32)?
+    }
+    if nanos <= -NANOS_PER_SEC_I32 {
+        let s2: i64 = secs.checked_sub(1i64) catch { std.Overflow {} => fail .Overflow }
+        return SignedDuration.new(s2, nanos + NANOS_PER_SEC_I32)?
+    }
+    SignedDuration.new(secs, nanos)?
+}
+
+/// Checked subtraction (`a - b`).
+pub fn SignedDuration.checked_sub(a: SignedDuration, b: SignedDuration) -> SignedDuration fails { Error } {
+    if b.secs == std.i64.MIN {
+        // Compute in exact 128-bit nanoseconds to handle subtracting MIN cleanly.
+        let ia: I128 = i128_from_secs_nanos(a.secs, a.nanos)?
+        let ib: I128 = i128_from_secs_nanos(b.secs, b.nanos)?
+        let diff: I128 = i128_checked_sub(ia, ib)?
+        let (s, n) = i128_to_secs_nanos(diff)?
+        return SignedDuration { secs: s, nanos: n }
+    }
+    a.checked_add(SignedDuration { secs: -b.secs, nanos: -b.nanos })?
+}
+
+/// Checked multiplication by `i32`.
+pub fn SignedDuration.checked_mul(d: SignedDuration, rhs: i32) -> SignedDuration fails { Error } {
+    d.checked_mul_i64(rhs.to_i64())?
+}
+
+/// Checked multiplication by `i64` using exact 128-bit nanosecond math.
+pub fn SignedDuration.checked_mul_i64(d: SignedDuration, rhs: i64) -> SignedDuration fails { Error } {
+    if d.is_zero() || rhs == 0i64 {
+        return SIGNED_DURATION_ZERO
+    }
+    let id: I128 = i128_from_secs_nanos(d.secs, d.nanos)?
+    let prod_mag: U128 = u128_checked_mul_u64(id.mag, i64_unsigned_abs(rhs))?
+    let neg: bool = id.neg != (rhs < 0i64)
+    let (s, n) = i128_to_secs_nanos(i128_from_parts(neg, prod_mag))?
+    SignedDuration { secs: s, nanos: n }
+}
+
+/// Checked truncating division by `i32`.
+pub fn SignedDuration.checked_div(d: SignedDuration, rhs: i32) -> SignedDuration fails { Error } {
+    d.checked_div_i64(rhs.to_i64())?
+}
+
+/// Checked truncating division by `i64` using exact 128-bit nanosecond math.
+pub fn SignedDuration.checked_div_i64(d: SignedDuration, rhs: i64) -> SignedDuration fails { Error } {
+    if rhs == 0i64 {
+        fail .DivisionByZero
+    }
+    if d.is_zero() {
+        return SIGNED_DURATION_ZERO
+    }
+    let id: I128 = i128_from_secs_nanos(d.secs, d.nanos)?
+    let (q, _) = u128_div_rem(id.mag, u128_from_u64(i64_unsigned_abs(rhs)))?
+    let neg: bool = id.neg != (rhs < 0i64)
+    let (s, n) = i128_to_secs_nanos(i128_from_parts(neg, q))?
+    SignedDuration { secs: s, nanos: n }
+}
+
+// --- Timestamp ---
+
+/// An exact instant on the Unix UTC timescale with nanosecond resolution.
+/// Guaranteed infallibly convertible to civil `DateTime` for every valid `Offset` (`-25:59:59..=+25:59:59`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Timestamp {
+    /// Whole seconds since `1970-01-01T00:00:00Z` (`TIMESTAMP_MIN_SECS..=TIMESTAMP_MAX_SECS`).
+    pub secs: i64,
+    /// Subsecond nanoseconds (`-999_999_999..=999_999_999`), matching the sign of `secs`.
+    pub nanos: i32,
+}
+
+/// Unix epoch (`1970-01-01T00:00:00Z`).
+pub const TIMESTAMP_UNIX_EPOCH: Timestamp = Timestamp { secs: 0i64, nanos: 0i32 }
+/// Minimum supported `Timestamp` (`-009999-01-02T01:59:59Z`).
+pub const TIMESTAMP_MIN: Timestamp = Timestamp { secs: TIMESTAMP_MIN_SECS, nanos: 0i32 }
+/// Maximum supported `Timestamp` (`9999-12-30T22:00:00.999999999Z`).
+pub const TIMESTAMP_MAX: Timestamp = Timestamp { secs: TIMESTAMP_MAX_SECS, nanos: 999_999_999i32 }
+
+impl std.Default for Timestamp {
+    @inline
+    fn default() -> Self {
+        TIMESTAMP_UNIX_EPOCH
+    }
+}
+
+/// Unix epoch (`1970-01-01T00:00:00Z`).
+@inline
+pub fn Timestamp.unix_epoch() -> Timestamp {
+    TIMESTAMP_UNIX_EPOCH
+}
+
+/// Minimum supported `Timestamp`.
+@inline
+pub fn Timestamp.min_value() -> Timestamp {
+    TIMESTAMP_MIN
+}
+
+/// Maximum supported `Timestamp`.
+@inline
+pub fn Timestamp.max_value() -> Timestamp {
+    TIMESTAMP_MAX
+}
+
+/// Construct a validated `Timestamp` from `(secs, nanos)`, balancing opposite-sign subsecond nanos.
+pub fn Timestamp.new(secs: i64, nanos: i32) -> Timestamp fails { Error } {
+    if secs < TIMESTAMP_MIN_SECS || secs > TIMESTAMP_MAX_SECS {
+        fail .OutOfRange { what: .TimestampSeconds, value: secs }
+    }
+    if nanos <= -NANOS_PER_SEC_I32 || nanos >= NANOS_PER_SEC_I32 {
+        fail .OutOfRange { what: .TimestampNanos, value: nanos.to_i64() }
+    }
+    if secs == TIMESTAMP_MIN_SECS && nanos < 0i32 {
+        fail .OutOfRange { what: .TimestampSeconds, value: secs }
+    }
+    if nanos == 0i32 || secs == 0i64 || (secs > 0i64 && nanos > 0i32) || (secs < 0i64 && nanos < 0i32) {
+        return Timestamp { secs, nanos }
+    }
+    if secs < 0i64 {
+        Timestamp { secs: secs + 1i64, nanos: nanos - NANOS_PER_SEC_I32 }
+    } else {
+        Timestamp { secs: secs - 1i64, nanos: nanos + NANOS_PER_SEC_I32 }
+    }
+}
+
+/// Construct a `Timestamp` from whole seconds since the Unix epoch.
+@inline
+pub fn Timestamp.from_second(second: i64) -> Timestamp fails { Error } {
+    if second < TIMESTAMP_MIN_SECS || second > TIMESTAMP_MAX_SECS {
+        fail .OutOfRange { what: .TimestampSeconds, value: second }
+    }
+    Timestamp { secs: second, nanos: 0i32 }
+}
+
+/// Construct a `Timestamp` from whole milliseconds since the Unix epoch.
+@inline
+pub fn Timestamp.from_millisecond(millisecond: i64) -> Timestamp fails { Error } {
+    if millisecond < TIMESTAMP_MIN_MILLIS || millisecond > TIMESTAMP_MAX_MILLIS {
+        fail .OutOfRange { what: .TimestampMillis, value: millisecond }
+    }
+    Timestamp {
+        secs: millisecond / MILLIS_PER_SEC,
+        nanos: (millisecond % MILLIS_PER_SEC).to_i32() * NANOS_PER_MILLI_I32,
+    }
+}
+
+/// Construct a `Timestamp` from whole microseconds since the Unix epoch.
+@inline
+pub fn Timestamp.from_microsecond(microsecond: i64) -> Timestamp fails { Error } {
+    if microsecond < TIMESTAMP_MIN_MICROS || microsecond > TIMESTAMP_MAX_MICROS {
+        fail .OutOfRange { what: .TimestampMicros, value: microsecond }
+    }
+    Timestamp {
+        secs: microsecond / MICROS_PER_SEC,
+        nanos: (microsecond % MICROS_PER_SEC).to_i32() * NANOS_PER_MICRO_I32,
+    }
+}
+
+/// Construct a `Timestamp` from `i64` nanoseconds since the Unix epoch (covers ~1677..2262).
+@inline
+pub fn Timestamp.from_nanosecond(nanosecond: i64) -> Timestamp fails { Error } {
+    let s: i64 = nanosecond / NANOS_PER_SEC
+    let n: i32 = (nanosecond % NANOS_PER_SEC).to_i32()
+    Timestamp.new(s, n)?
+}
+
+/// Construct a `Timestamp` from a `SignedDuration` since the Unix epoch.
+@inline
+pub fn Timestamp.from_duration(d: SignedDuration) -> Timestamp fails { Error } {
+    Timestamp.new(d.secs, d.nanos)?
+}
+
+/// Convert `ts` to whole seconds since the Unix epoch (truncated toward zero).
+@inline
+pub fn Timestamp.as_second(ts: Timestamp) -> i64 {
+    ts.secs
+}
+
+/// Convert `ts` to whole milliseconds since the Unix epoch (infallible for all valid `Timestamp`s).
+@inline
+pub fn Timestamp.as_millisecond(ts: Timestamp) -> i64 {
+    ts.secs * MILLIS_PER_SEC + (ts.nanos / NANOS_PER_MILLI_I32).to_i64()
+}
+
+/// Convert `ts` to whole microseconds since the Unix epoch (infallible for all valid `Timestamp`s).
+@inline
+pub fn Timestamp.as_microsecond(ts: Timestamp) -> i64 {
+    ts.secs * MICROS_PER_SEC + (ts.nanos / NANOS_PER_MICRO_I32).to_i64()
+}
+
+/// Convert `ts` to `i64` nanoseconds since the Unix epoch (fails if outside `i64` nanosecond range).
+@inline
+pub fn Timestamp.as_nanosecond(ts: Timestamp) -> i64 fails { Error } {
+    let s: i64 = ts.secs.checked_mul(NANOS_PER_SEC) catch { std.Overflow {} => fail .Overflow }
+    s.checked_add(ts.nanos.to_i64()) catch { std.Overflow {} => fail .Overflow }
+}
+
+@inline
+pub fn Timestamp.subsec_nanosecond(ts: Timestamp) -> i32 {
+    ts.nanos
+}
+
+@inline
+pub fn Timestamp.subsec_millisecond(ts: Timestamp) -> i32 {
+    ts.nanos / NANOS_PER_MILLI_I32
+}
+
+@inline
+pub fn Timestamp.subsec_microsecond(ts: Timestamp) -> i32 {
+    ts.nanos / NANOS_PER_MICRO_I32
+}
+
+/// Convert `ts` to a `SignedDuration` since `1970-01-01T00:00:00Z`.
+@inline
+pub fn Timestamp.as_duration(ts: Timestamp) -> SignedDuration {
+    SignedDuration { secs: ts.secs, nanos: ts.nanos }
+}
+
+/// Infallibly project `ts` into a civil `DateTime` at the given UTC `offset`.
+@inline
+pub fn Timestamp.to_datetime(ts: Timestamp, offset: Offset) -> DateTime {
+    let raw_secs: i64 = ts.secs + offset.seconds.to_i64()
+    let floor_secs: i64 = if ts.nanos < 0i32 { raw_secs - 1i64 } else { raw_secs }
+    let civil_nanos: i32 = if ts.nanos < 0i32 { ts.nanos + NANOS_PER_SEC_I32 } else { ts.nanos }
+    let epoch_days: i32 = div_euclid_i64(floor_secs, SECS_PER_DAY).to_i32()
+    let sec_of_day: i64 = rem_euclid_i64(floor_secs, SECS_PER_DAY)
+    let (year, month, day) = epoch_days_to_ymd_unchecked(epoch_days)
+    let hour: i8 = (sec_of_day / 3_600i64).to_i8()
+    let rem: i64 = sec_of_day % 3_600i64
+    let minute: i8 = (rem / 60i64).to_i8()
+    let second: i8 = (rem % 60i64).to_i8()
+    DateTime {
+        date: Date { year, month, day },
+        time: Time { hour, minute, second, nanosecond: civil_nanos },
+    }
+}
+
+/// Convert a civil `DateTime` and UTC `offset` back into a `Timestamp`.
+/// Fails if the resulting UTC instant falls outside `[Timestamp.MIN, Timestamp.MAX]`.
+@inline
+pub fn Timestamp.from_datetime(dt: DateTime, offset: Offset) -> Timestamp fails { Error } {
+    let floor_secs: i64 = dt.date.to_epoch_days().to_i64() * SECS_PER_DAY
+        + dt.time.to_seconds_since_midnight().to_i64()
+        - offset.seconds.to_i64()
+    let civil_nanos: i32 = dt.time.nanosecond
+    let dur: SignedDuration = duration_from_floor_secs_nanos(floor_secs, civil_nanos)
+    Timestamp.new(dur.secs, dur.nanos)?
+}
+
+/// Add a `SignedDuration` to `ts`.
+@inline
+pub fn Timestamp.checked_add_duration(ts: Timestamp, dur: SignedDuration) -> Timestamp fails { Error } {
+    let sum: SignedDuration = ts.as_duration().checked_add(dur)?
+    Timestamp.from_duration(sum)?
+}
+
+/// Subtract a `SignedDuration` from `ts`.
+@inline
+pub fn Timestamp.checked_sub_duration(ts: Timestamp, dur: SignedDuration) -> Timestamp fails { Error } {
+    let diff: SignedDuration = ts.as_duration().checked_sub(dur)?
+    Timestamp.from_duration(diff)?
+}
+
+/// Add a time-only `Span` to `ts` (fails if `span` contains calendar units `Day..=Year`).
+pub fn Timestamp.checked_add_span(ts: Timestamp, span: Span) -> Timestamp fails { Error } {
+    if span.has_calendar_units() {
+        fail .InvalidUnitConfig { kind: .CalendarUnitUnsupported }
+    }
+    let dur: SignedDuration = span.time_only_duration()?
+    ts.checked_add_duration(dur)?
+}
+
+/// Subtract a time-only `Span` from `ts`.
+@inline
+pub fn Timestamp.checked_sub_span(ts: Timestamp, span: Span) -> Timestamp fails { Error } {
+    ts.checked_add_span(span.negate())?
+}
+
+/// Exact `SignedDuration` from `ts` until `other` (`other - ts`).
+@inline
+pub fn Timestamp.duration_until(ts: Timestamp, other: Timestamp) -> SignedDuration {
+    other.as_duration().checked_sub(ts.as_duration()) ?? SIGNED_DURATION_ZERO
+}
+
+/// Exact `SignedDuration` elapsed since `other` (`ts - other`).
+@inline
+pub fn Timestamp.duration_since(ts: Timestamp, other: Timestamp) -> SignedDuration {
+    ts.as_duration().checked_sub(other.as_duration()) ?? SIGNED_DURATION_ZERO
+}
+
+/// Balanced `Span` from `ts` until `other` using `largest` (`Nanosecond..=Hour`).
+pub fn Timestamp.until(ts: Timestamp, other: Timestamp, largest: Unit) -> Span fails { Error } {
+    if largest > .Hour {
+        fail .InvalidUnitConfig { kind: .UnsupportedUnit }
+    }
+    let diff: SignedDuration = other.as_duration().checked_sub(ts.as_duration())?
+    span_from_invariant_duration(largest, diff)?
+}
+
+/// Balanced `Span` elapsed since `other` using `largest` (`Nanosecond..=Hour`).
+@inline
+pub fn Timestamp.since(ts: Timestamp, other: Timestamp, largest: Unit) -> Span fails { Error } {
+    let sp: Span = ts.until(other, largest)?
+    sp.negate()
+}

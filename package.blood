@@ -1,0 +1,9 @@
+/// Pure Blood ISO 8601 / RFC 9557 (IXDTF) civil datetime, timestamp, span, friendly duration,
+/// calendar arithmetic, rounding, strftime/strptime, and RFC 2822 library inspired by BurntSushi/jiff.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "jiff"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,262 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for all hot paths plus
+/// `std.Tape` property tests (bijections, roundtrips, calendar symmetry, and trap-free byte fuzzing).
+namespace jiff
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_parsers_and_calendar() -> bool fails { Error } {
+    // 1. O(1) calendar epoch-day bijection.
+    let ep: i32 = date_to_epoch_days(2026i16, 12i8, 30i8)
+    let d_rt: Date = epoch_days_to_date(ep)?
+    let iwd: ISOWeekDate = ISOWeekDate.from_date(d_rt)
+    let d_iwd: Date = iwd.to_date()
+
+    // 2. Date.parse_bytes, Time.parse_bytes, DateTime.parse_bytes, Offset.parse_bytes, ISOWeekDate.parse_bytes.
+    let d: Date = Date.parse_bytes("2026-12-30")?
+    let d_neg: Date = Date.parse_bytes("-000044-03-15")?
+    let t: Time = Time.parse_bytes("19:57:28.123456789")?
+    let dt: DateTime = DateTime.parse_bytes("2026-12-30T19:57:28.123456789")?
+    let off: Offset = Offset.parse_bytes("-03:00")?
+    let wk: ISOWeekDate = ISOWeekDate.parse_bytes("2026-W53-3")?
+
+    // 3. Timestamp.parse_bytes (including RFC 9557 annotations!).
+    let ts: Timestamp = Timestamp.parse_bytes("2026-12-30T16:57:28.123456789-03:00[America/Sao_Paulo][u-ca=iso8601]")?
+    let ts_dt: DateTime = ts.to_datetime(off)
+
+    // 4. Span.parse_iso_bytes, Span.parse_friendly_bytes, SignedDuration.parse_iso_bytes, SignedDuration.parse_friendly_bytes.
+    let sp_iso: Span = Span.parse_iso_bytes("P1Y2M3W4DT5H6M7.123456789S")?
+    let sp_fr: Span = Span.parse_friendly_bytes("1y 2mo 3w 4d 5h 6m 7s 8ms 9us 10ns")?
+    let sd_iso: SignedDuration = SignedDuration.parse_iso_bytes("PT2H30M15.5S")?
+    let sd_fr: SignedDuration = SignedDuration.parse_friendly_bytes("2 hours, 30 minutes, 15 seconds ago")?
+
+    // 5. strptime_bytes & parse_rfc2822_bytes.
+    let tm: BrokenDownTime = strptime_bytes("%Y-%m-%d %H:%M:%S", "2026-12-30 19:57:28")?
+    let rfc: ParsedRfc2822 = parse_rfc2822_bytes("Wed, 30 Dec 2026 19:57:28 +0000")?
+
+    // 6. Date.checked_add_span, Date.until, and RoundMode.
+    let clamped: Date = Date.new(2024i16, 1i8, 31i8)?.checked_add_span(Span.new().months(1i32))?
+    let diff: Span = d_neg.until(d, .Year)?
+    let rounded_ts: Timestamp = ts.round(RoundOptions.new().smallest(.Second).mode(.HalfEven))?
+
+    d_rt == d
+        && d_iwd == d
+        && wk == iwd
+        && dt.date == d
+        && dt.time == t
+        && ts_dt.date == d
+        && sp_iso.years == 1i16
+        && sp_fr.nanoseconds == 10i64
+        && sd_iso.secs == 9_015i64
+        && sd_fr.secs == -9_015i64
+        && tm.to_date()? == d
+        && rfc.datetime.date == d
+        && clamped == Date.new(2024i16, 2i8, 29i8)?
+        && diff.years == 2070i16
+        && rounded_ts.secs == ts.secs
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_paths() -> bool {
+    let e1: Result<Date, Error> = try Date.parse_bytes("2023-02-29")
+    let e2: Result<Timestamp, Error> = try Timestamp.parse_bytes("2026-12-30T16:57:28-03:00[!unknown=1]")
+    let e3: Result<Span, Error> = try Span.parse_friendly_bytes("-5s ago")
+    let e4: Result<SignedDuration, Error> = try SignedDuration.parse_iso_bytes("P1D")
+    e1.is_err() && e2.is_err() && e3.is_err() && e4.is_err()
+}
+
+test "budget: all hot parsers, calendar conversions, arithmetic, and error paths execute with 0 heap allocs" {
+    assert zero_alloc_hot_parsers_and_calendar()?
+    assert zero_alloc_error_paths()
+}
+
+// --- `std.Tape` Property & Fuzz Tests ---
+
+priv fn draw_date(mut t: std.Tape) -> Date {
+    let span: u64 = (EPOCH_DAY_MAX - EPOCH_DAY_MIN + 1i32).to_u64()
+    let day: i32 = EPOCH_DAY_MIN + t.pick(span).to_i32()
+    epoch_days_to_date(day) ?? DATE_ZERO
+}
+
+priv fn draw_time(mut t: std.Tape) -> Time {
+    let h: i8 = t.pick(24u64).to_i8()
+    let m: i8 = t.pick(60u64).to_i8()
+    let s: i8 = t.pick(60u64).to_i8()
+    let ns: i32 = if t.pick(3u64) == 0u64 {
+        0i32
+    } else {
+        t.pick(1_000_000_000u64).to_i32()
+    }
+    Time { hour: h, minute: m, second: s, nanosecond: ns }
+}
+
+priv fn draw_offset(mut t: std.Tape) -> Offset {
+    let span: u64 = (OFFSET_SECONDS_MAX - OFFSET_SECONDS_MIN + 1i32).to_u64()
+    let s: i32 = OFFSET_SECONDS_MIN + t.pick(span).to_i32()
+    Offset { seconds: s }
+}
+
+priv fn draw_timestamp(mut t: std.Tape) -> Timestamp {
+    let sec_span: u64 = (TIMESTAMP_MAX_SECS - TIMESTAMP_MIN_SECS + 1i64).to_u64()
+    let secs: i64 = TIMESTAMP_MIN_SECS + t.pick(sec_span).to_i64()
+    let raw_ns: i32 = t.pick(1_000_000_000u64).to_i32()
+    let nanos: i32 = if secs < 0i64 {
+        if secs == TIMESTAMP_MIN_SECS { 0i32 } else { -raw_ns }
+    } else {
+        raw_ns
+    }
+    Timestamp { secs, nanos }
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+test "property: Date <-> epoch_days bijection and ISOWeekDate bijection across -9999..=9999" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..64u64 {
+        let d: Date = draw_date(mut t)
+        let ep: i32 = d.to_epoch_days()
+        assert epoch_days_to_date(ep)? == d
+        assert Date.new(d.year, d.month, d.day)? == d
+
+        // ISO week date bijection + ISO string roundtrip.
+        let iwd: ISOWeekDate = d.iso_week_date()
+        assert iwd.to_date() == d
+        assert ISOWeekDate.new(iwd.year, iwd.week, iwd.weekday)? == iwd
+        assert ISOWeekDate.parse(iwd.to_iso_string())? == iwd
+
+        // Date ISO 8601 roundtrip + Ord preservation.
+        assert Date.parse(d.to_iso_string())? == d
+        let d2: Date = draw_date(mut t)
+        assert (d < d2) == (ep < d2.to_epoch_days())
+    }
+}
+
+test "property: Date/DateTime until & checked_add_span / checked_sub_span symmetry" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..40u64 {
+        let d1: Date = draw_date(mut t)
+        let d2: Date = draw_date(mut t)
+        let sp_day: Span = d1.until(d2, .Day)?
+        assert d1.checked_add_span(sp_day)? == d2
+        assert d2.checked_sub_span(sp_day)? == d1
+        assert d2.since(d1, .Day)? == sp_day
+
+        let sp_week: Span = d1.until(d2, .Week)?
+        assert d1.checked_add_span(sp_week)? == d2
+        assert d2.checked_sub_span(sp_week)? == d1
+
+        // Years/months until: forward addition ALWAYS recovers d2!
+        let sp_year: Span = d1.until(d2, .Year)?
+        assert d1.checked_add_span(sp_year)? == d2
+
+        // DateTime symmetry with Hour largest unit.
+        let dt1: DateTime = DateTime { date: d1, time: draw_time(mut t) }
+        let dt2: DateTime = DateTime { date: d2, time: draw_time(mut t) }
+        let dt_sp: Span = dt1.until(dt2, .Hour)?
+        assert dt1.checked_add_span(dt_sp)? == dt2
+        assert dt2.checked_sub_span(dt_sp)? == dt1
+    }
+}
+
+test "property: Timestamp <-> DateTime roundtrip, ISO 8601 roundtrip, and RFC 2822 roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let ts: Timestamp = draw_timestamp(mut t)
+        let off: Offset = draw_offset(mut t)
+        let dt: DateTime = ts.to_datetime(off)
+        assert Timestamp.from_datetime(dt, off)? == ts
+        assert Timestamp.parse(ts.to_iso_string())? == ts
+        assert Timestamp.parse(ts.to_iso_string_with_offset(off))? == ts
+        assert DateTime.parse(dt.to_iso_string())? == dt
+        assert Time.parse(dt.time.to_iso_string())? == dt.time
+        assert Offset.parse(off.to_iso_string())? == off
+
+        // RFC 2822 roundtrip for non-negative years with whole-second timestamp & minute-aligned offset.
+        let utc_dt: DateTime = ts.to_datetime(OFFSET_UTC)
+        if utc_dt.date.year >= 0i16 {
+            let whole_ts: Timestamp = Timestamp.from_second(utc_dt.date.to_epoch_days().to_i64() * SECS_PER_DAY
+                + utc_dt.time.to_seconds_since_midnight().to_i64())?
+            let rfc_s: str = format_rfc2822_utc(whole_ts)?
+            assert parse_rfc2822_timestamp(rfc_s)? == whole_ts
+            let http_s: str = format_rfc9110(whole_ts)?
+            assert parse_rfc2822_timestamp(http_s)? == whole_ts
+        }
+    }
+}
+
+test "property: Span and SignedDuration ISO 8601 & Friendly format roundtrips" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let neg: bool = t.pick(2u64) == 1u64
+        let sign: i64 = if neg { -1i64 } else { 1i64 }
+        let sp: Span = Span.new()
+            .years((t.pick(50u64).to_i64() * sign).to_i16())
+            .months((t.pick(12u64).to_i64() * sign).to_i32())
+            .weeks((t.pick(4u64).to_i64() * sign).to_i32())
+            .days((t.pick(28u64).to_i64() * sign).to_i32())
+            .hours((t.pick(24u64).to_i64() * sign).to_i32())
+            .minutes(t.pick(60u64).to_i64() * sign)
+            .seconds(t.pick(60u64).to_i64() * sign)
+            .milliseconds(t.pick(1000u64).to_i64() * sign)
+            .microseconds(t.pick(1000u64).to_i64() * sign)
+            .nanoseconds(t.pick(1000u64).to_i64() * sign)
+
+        // Friendly Compact, Short, Verbose, and ISO 8601 all roundtrip losslessly!
+        assert Span.parse_iso(sp.to_iso_string())? == sp
+        assert Span.parse_friendly(sp.to_friendly_string())? == sp
+        assert Span.parse_friendly(sp.to_friendly_with(FriendlyPrinterOptions.new().designator(.Short)))? == sp
+        assert Span.parse_friendly(sp.to_friendly_with(
+            FriendlyPrinterOptions.new().designator(.Verbose).spacing(.BetweenUnitsAndDesignators).comma_after_designator(true)
+        ))? == sp
+        assert Span.parse(sp.to_friendly_string())? == sp
+
+        // SignedDuration ISO 8601, Friendly, and HMS roundtrips!
+        let secs: i64 = (t.pick(10_000_000u64).to_i64()) * sign
+        let nanos: i32 = (t.pick(1_000_000_000u64).to_i64() * sign).to_i32()
+        let sd: SignedDuration = SignedDuration.new(secs, nanos)?
+        assert SignedDuration.parse_iso(sd.to_iso_string())? == sd
+        assert SignedDuration.parse_friendly(sd.to_friendly_string())? == sd
+        assert SignedDuration.parse_friendly(sd.to_friendly_with(FriendlyPrinterOptions.new().hours_minutes_seconds(true)))? == sd
+    }
+}
+
+test "fuzz: arbitrary raw bytes never trap on any jiff parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 64u64)
+        let s: [u8] = raw.view_of()
+        let r1: Result<Date, Error> = try Date.parse_bytes(s)
+        let r2: Result<Time, Error> = try Time.parse_bytes(s)
+        let r3: Result<DateTime, Error> = try DateTime.parse_bytes(s)
+        let r4: Result<Offset, Error> = try Offset.parse_bytes(s)
+        let r5: Result<Timestamp, Error> = try Timestamp.parse_bytes(s)
+        let r6: Result<ISOWeekDate, Error> = try ISOWeekDate.parse_bytes(s)
+        let r7: Result<ParsedIxdtf, Error> = try parse_ixdtf_bytes(s)
+        let r8: Result<Span, Error> = try Span.parse_iso_bytes(s)
+        let r9: Result<Span, Error> = try Span.parse_friendly_bytes(s)
+        let r10: Result<SignedDuration, Error> = try SignedDuration.parse_iso_bytes(s)
+        let r11: Result<SignedDuration, Error> = try SignedDuration.parse_friendly_bytes(s)
+        let r12: Result<ParsedRfc2822, Error> = try parse_rfc2822_bytes(s)
+        let r13: Result<BrokenDownTime, Error> = try strptime_bytes("%Y-%m-%d %H:%M:%S %z", s)
+        assert r1.is_ok() || r1.is_err()
+        assert r2.is_ok() || r2.is_err()
+        assert r3.is_ok() || r3.is_err()
+        assert r4.is_ok() || r4.is_err()
+        assert r5.is_ok() || r5.is_err()
+        assert r6.is_ok() || r6.is_err()
+        assert r7.is_ok() || r7.is_err()
+        assert r8.is_ok() || r8.is_err()
+        assert r9.is_ok() || r9.is_err()
+        assert r10.is_ok() || r10.is_err()
+        assert r11.is_ok() || r11.is_err()
+        assert r12.is_ok() || r12.is_err()
+        assert r13.is_ok() || r13.is_err()
+    }
+}

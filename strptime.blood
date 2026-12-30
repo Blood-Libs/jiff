@@ -1,0 +1,1351 @@
+/// POSIX/Jiff `strftime` & `strptime` (`%Y`, `%y`, `%C`, `%m`, `%d`, `%e`, `%H`, `%I`, `%M`, `%S`,
+/// `%f`, `%.f`, `%3f`, `%6f`, `%9f`, `%p`, `%P`, `%a`, `%A`, `%b`, `%B`, `%j`, `%u`, `%w`, `%V`, `%G`,
+/// `%F`, `%T`, `%R`, `%z`, `%:z`, `%s`, `%%` + padding/case flags) and RFC 2822 / RFC 9110 parser & formatter.
+namespace jiff
+
+/// English month names (1-indexed via `month - 1`).
+priv fn month_short_name(m: i8) -> str {
+    match m {
+        1i8 => "Jan",
+        2i8 => "Feb",
+        3i8 => "Mar",
+        4i8 => "Apr",
+        5i8 => "May",
+        6i8 => "Jun",
+        7i8 => "Jul",
+        8i8 => "Aug",
+        9i8 => "Sep",
+        10i8 => "Oct",
+        11i8 => "Nov",
+        12i8 => "Dec",
+        _ => "",
+    }
+}
+
+priv fn month_long_name(m: i8) -> str {
+    match m {
+        1i8 => "January",
+        2i8 => "February",
+        3i8 => "March",
+        4i8 => "April",
+        5i8 => "May",
+        6i8 => "June",
+        7i8 => "July",
+        8i8 => "August",
+        9i8 => "September",
+        10i8 => "October",
+        11i8 => "November",
+        12i8 => "December",
+        _ => "",
+    }
+}
+
+/// Intermediate broken-down temporal fields used by `strftime` and `strptime`.
+@derive(Copy, Eq, Hash)
+pub struct BrokenDownTime {
+    pub year: Option<i16>,
+    pub century: Option<i8>,
+    pub year_two_digit: Option<i8>,
+    pub month: Option<i8>,
+    pub day: Option<i8>,
+    pub day_of_year: Option<i16>,
+    pub iso_week_year: Option<i16>,
+    pub iso_week: Option<i8>,
+    pub weekday: Option<Weekday>,
+    pub hour: Option<i8>,
+    pub hour12: Option<i8>,
+    pub is_pm: Option<bool>,
+    pub minute: Option<i8>,
+    pub second: Option<i8>,
+    pub nanosecond: Option<i32>,
+    pub offset: Option<Offset>,
+    pub timestamp_secs: Option<i64>,
+}
+
+/// Empty `BrokenDownTime` with all fields `.None`.
+pub fn BrokenDownTime.new() -> BrokenDownTime {
+    BrokenDownTime {
+        year: .None,
+        century: .None,
+        year_two_digit: .None,
+        month: .None,
+        day: .None,
+        day_of_year: .None,
+        iso_week_year: .None,
+        iso_week: .None,
+        weekday: .None,
+        hour: .None,
+        hour12: .None,
+        is_pm: .None,
+        minute: .None,
+        second: .None,
+        nanosecond: .None,
+        offset: .None,
+        timestamp_secs: .None,
+    }
+}
+
+/// Populate `BrokenDownTime` from a `Date`.
+pub fn BrokenDownTime.from_date(d: Date) -> BrokenDownTime {
+    let iwd: ISOWeekDate = d.iso_week_date()
+    BrokenDownTime {
+        year: .Some(d.year),
+        month: .Some(d.month),
+        day: .Some(d.day),
+        day_of_year: .Some(d.day_of_year()),
+        iso_week_year: .Some(iwd.year),
+        iso_week: .Some(iwd.week),
+        weekday: .Some(d.weekday()),
+        ..BrokenDownTime.new()
+    }
+}
+
+/// Populate `BrokenDownTime` from a `Time`.
+pub fn BrokenDownTime.from_time(t: Time) -> BrokenDownTime {
+    let h12: i8 = match t.hour % 12i8 {
+        0i8 => 12i8,
+        v => v,
+    }
+    BrokenDownTime {
+        hour: .Some(t.hour),
+        hour12: .Some(h12),
+        is_pm: .Some(t.hour >= 12i8),
+        minute: .Some(t.minute),
+        second: .Some(t.second),
+        nanosecond: .Some(t.nanosecond),
+        ..BrokenDownTime.new()
+    }
+}
+
+/// Populate `BrokenDownTime` from a `DateTime`.
+pub fn BrokenDownTime.from_datetime(dt: DateTime) -> BrokenDownTime {
+    let iwd: ISOWeekDate = dt.date.iso_week_date()
+    let h12: i8 = match dt.time.hour % 12i8 {
+        0i8 => 12i8,
+        v => v,
+    }
+    BrokenDownTime {
+        year: .Some(dt.date.year),
+        month: .Some(dt.date.month),
+        day: .Some(dt.date.day),
+        day_of_year: .Some(dt.date.day_of_year()),
+        iso_week_year: .Some(iwd.year),
+        iso_week: .Some(iwd.week),
+        weekday: .Some(dt.date.weekday()),
+        hour: .Some(dt.time.hour),
+        hour12: .Some(h12),
+        is_pm: .Some(dt.time.hour >= 12i8),
+        minute: .Some(dt.time.minute),
+        second: .Some(dt.time.second),
+        nanosecond: .Some(dt.time.nanosecond),
+        ..BrokenDownTime.new()
+    }
+}
+
+/// Populate `BrokenDownTime` from a `Timestamp` and `Offset`.
+pub fn BrokenDownTime.from_timestamp(ts: Timestamp, offset: Offset) -> BrokenDownTime {
+    let dt: DateTime = ts.to_datetime(offset)
+    let base: BrokenDownTime = BrokenDownTime.from_datetime(dt)
+    let floor_secs: i64 = if ts.nanos < 0i32 { ts.secs - 1i64 } else { ts.secs }
+    BrokenDownTime {
+        offset: .Some(offset),
+        timestamp_secs: .Some(floor_secs),
+        ..base
+    }
+}
+
+/// Resolve parsed fields into a `Date`, verifying weekday consistency if present.
+pub fn BrokenDownTime.to_date(tm: BrokenDownTime) -> Date fails { Error } {
+    let resolved_year: Option<i16> = if tm.year is .Some(y) {
+        .Some(y)
+    } else if tm.century is .Some(c) && tm.year_two_digit is .Some(yy) {
+        .Some(c.to_i16() * 100i16 + yy.to_i16())
+    } else if tm.year_two_digit is .Some(yy) {
+        // POSIX/Jiff rule: 69..=99 => 1969..=1999, 0..=68 => 2000..=2068.
+        let y: i16 = if yy >= 69i8 { 1900i16 + yy.to_i16() } else { 2000i16 + yy.to_i16() }
+        .Some(y)
+    } else {
+        .None
+    }
+
+    let d: Date = if resolved_year is .Some(y) && tm.month is .Some(m) && tm.day is .Some(day) {
+        Date.new(y, m, day)?
+    } else if resolved_year is .Some(y) && tm.day_of_year is .Some(doy) {
+        Date.from_day_of_year(y, doy)?
+    } else if tm.iso_week_year is .Some(iy) && tm.iso_week is .Some(iw) && tm.weekday is .Some(wd) {
+        ISOWeekDate.new(iy, iw, wd)?.to_date()
+    } else if tm.timestamp_secs is .Some(ts_s) {
+        let off: Offset = tm.offset ?? OFFSET_UTC
+        let ts: Timestamp = Timestamp.from_second(ts_s)?
+        ts.to_datetime(off).date
+    } else {
+        fail .Parse { kind: .MissingRequiredField, at: 0u64 }
+    }
+
+    // Validate weekday consistency if weekday was parsed!
+    if tm.weekday is .Some(wd) {
+        if d.weekday() != wd {
+            fail .Parse { kind: .WeekdayMismatch, at: 0u64 }
+        }
+    }
+    if tm.day_of_year is .Some(doy) {
+        if d.day_of_year() != doy {
+            fail .Parse { kind: .InvalidDate, at: 0u64 }
+        }
+    }
+    d
+}
+
+/// Resolve parsed fields into a `Time` (defaults missing minute/second/nanosecond to 0 when hour is present).
+pub fn BrokenDownTime.to_time(tm: BrokenDownTime) -> Time fails { Error } {
+    let hour: i8 = if tm.hour is .Some(h) {
+        h
+    } else if tm.hour12 is .Some(h12) {
+        let .Some(pm) = tm.is_pm else {
+            fail .Parse { kind: .AmbiguousHour12, at: 0u64 }
+        }
+        let base: i8 = if h12 == 12i8 { 0i8 } else { h12 }
+        if pm { base + 12i8 } else { base }
+    } else if tm.timestamp_secs is .Some(ts_s) {
+        let off: Offset = tm.offset ?? OFFSET_UTC
+        let civil_ns: i32 = tm.nanosecond ?? 0i32
+        let dur: SignedDuration = duration_from_floor_secs_nanos(ts_s, civil_ns)
+        let ts: Timestamp = Timestamp.from_duration(dur)?
+        return ts.to_datetime(off).time
+    } else {
+        fail .Parse { kind: .MissingRequiredField, at: 0u64 }
+    }
+    let minute: i8 = tm.minute ?? 0i8
+    let second: i8 = tm.second ?? 0i8
+    let nanosecond: i32 = tm.nanosecond ?? 0i32
+    Time.new(hour, minute, second, nanosecond)?
+}
+
+/// Resolve parsed fields into a `DateTime` (time defaults to midnight if completely omitted).
+pub fn BrokenDownTime.to_datetime(tm: BrokenDownTime) -> DateTime fails { Error } {
+    if tm.timestamp_secs is .Some(ts_s) && tm.year is .None && tm.iso_week_year is .None {
+        let off: Offset = tm.offset ?? OFFSET_UTC
+        let civil_ns: i32 = tm.nanosecond ?? 0i32
+        let dur: SignedDuration = duration_from_floor_secs_nanos(ts_s, civil_ns)
+        let ts: Timestamp = Timestamp.from_duration(dur)?
+        return ts.to_datetime(off)
+    }
+    let d: Date = tm.to_date()?
+    let has_time: bool = tm.hour is .Some(_) || tm.hour12 is .Some(_) || tm.minute is .Some(_) || tm.second is .Some(_)
+    let t: Time = if has_time { tm.to_time()? } else { TIME_MIN }
+    DateTime { date: d, time: t }
+}
+
+/// Resolve parsed fields into a `Timestamp` (requires `%s` or a date + offset).
+pub fn BrokenDownTime.to_timestamp(tm: BrokenDownTime) -> Timestamp fails { Error } {
+    if tm.timestamp_secs is .Some(ts_s) {
+        let civil_ns: i32 = tm.nanosecond ?? 0i32
+        let dur: SignedDuration = duration_from_floor_secs_nanos(ts_s, civil_ns)
+        return Timestamp.from_duration(dur)?
+    }
+    let .Some(off) = tm.offset else {
+        fail .Parse { kind: .MissingRequiredField, at: 0u64 }
+    }
+    let dt: DateTime = tm.to_datetime()?
+    Timestamp.from_datetime(dt, off)?
+}
+
+// --- `strftime` Formatter ---
+
+/// Helper: push string with case flag (`^` uppercase, `#` swap case).
+priv fn push_str_cased(mut b: std.text.Builder, s: str, flag_upper: bool, flag_swap: bool) {
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        let c: u8 = bytes[i]
+        let out: u8 = if flag_upper {
+            to_ascii_upper(c)
+        } else if flag_swap {
+            if c >= 65u8 && c <= 90u8 { c + 32u8 } else if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        } else {
+            c
+        }
+        b.push_byte(out)
+    }
+}
+
+/// Helper: push signed integer padded according to `pad_char` (`0` = no pad, `48` = `'0'`, `32` = `' '`) and `width`.
+priv fn push_signed_padded(mut b: std.text.Builder, v: i64, width: u64, pad_char: u8) {
+    let neg: bool = v < 0i64
+    let mag: u64 = i64_unsigned_abs(v)
+    if neg {
+        if pad_char == 48u8 {
+            b.push_byte(45u8)
+            let w: u64 = if width > 1u64 { width - 1u64 } else { 0u64 }
+            push_padded_u64(mut b, mag, w, 48u8)
+        } else if pad_char == 32u8 {
+            // Space pad before minus sign.
+            let digits: u64 = count_u64_digits(mag) + 1u64
+            let spaces: u64 = if width > digits { width - digits } else { 0u64 }
+            for _ in 0u64..spaces { b.push_byte(32u8) }
+            b.push_byte(45u8)
+            b.push_u64(mag)
+        } else {
+            b.push_byte(45u8)
+            b.push_u64(mag)
+        }
+    } else if pad_char == 0u8 {
+        b.push_u64(mag)
+    } else {
+        push_padded_u64(mut b, mag, width, pad_char)
+    }
+}
+
+@inline
+priv fn count_u64_digits(v: u64) -> u64 {
+    if v == 0u64 {
+        return 1u64
+    }
+    let cur: u64 = v
+    let n: u64 = 0u64
+    while cur > 0u64 {
+        cur = cur / 10u64
+        n += 1u64
+    }
+    n
+}
+
+/// Push fractional seconds for `%f`, `%.f`, `%3f`, `%6f`, `%9f`, `%N`.
+priv fn push_strftime_fraction(mut b: std.text.Builder, nanos: i32, with_dot: bool, prec: Option<u64>) {
+    if with_dot && prec is .None && nanos == 0i32 {
+        return
+    }
+    if with_dot {
+        b.push_byte(46u8)
+    }
+    let buf: [u8; 9] = [48u8; 9]
+    let cur: i32 = nanos
+    for i in 0u64..9u64 {
+        buf[8u64 - i] = (48i32 + (cur % 10i32)).to_u8()
+        cur = cur / 10i32
+    }
+    if prec is .Some(w) {
+        let count: u64 = if w > 9u64 { 9u64 } else if w == 0u64 { 1u64 } else { w }
+        for i in 0u64..count {
+            b.push_byte(buf[i])
+        }
+        return
+    }
+    if nanos == 0i32 {
+        b.push_byte(48u8)
+        return
+    }
+    let end: u64 = 9u64
+    while end > 1u64 && buf[end - 1u64] == 48u8 {
+        end -= 1u64
+    }
+    for i in 0u64..end {
+        b.push_byte(buf[i])
+    }
+}
+
+/// Push offset for `%z`, `%:z`, `%::z`, `%:::z`.
+priv fn push_strftime_offset(mut b: std.text.Builder, off: Offset, colons: u8) {
+    let (neg, h, m, s) = off.parts()
+    b.push_byte(if neg { 45u8 } else { 43u8 })
+    push_padded_u64(mut b, h.to_u64(), 2u64, 48u8)
+    if colons == 0u8 {
+        push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+        if s != 0i8 {
+            push_padded_u64(mut b, s.to_u64(), 2u64, 48u8)
+        }
+    } else if colons == 1u8 {
+        b.push_byte(58u8)
+        push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+        if s != 0i8 {
+            b.push_byte(58u8)
+            push_padded_u64(mut b, s.to_u64(), 2u64, 48u8)
+        }
+    } else if colons == 2u8 {
+        b.push_byte(58u8)
+        push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+        b.push_byte(58u8)
+        push_padded_u64(mut b, s.to_u64(), 2u64, 48u8)
+    } else {
+        // %:::z => shortest necessary
+        if m != 0i8 || s != 0i8 {
+            b.push_byte(58u8)
+            push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+            if s != 0i8 {
+                b.push_byte(58u8)
+                push_padded_u64(mut b, s.to_u64(), 2u64, 48u8)
+            }
+        }
+    }
+}
+
+/// Compute POSIX week number (`%U`: Sunday-based, `%W`: Monday-based).
+priv fn posix_week_number(doy: i16, wd: Weekday, monday_based: bool) -> i64 {
+    let wd_offset: i64 = if monday_based {
+        wd.to_monday_zero_offset().to_i64()
+    } else {
+        wd.to_sunday_zero_offset().to_i64()
+    }
+    (doy.to_i64() + 6i64 - wd_offset) / 7i64
+}
+
+/// Format `tm` according to POSIX/Jiff format string `fmt`.
+pub fn BrokenDownTime.strftime(tm: BrokenDownTime, fmt: str) -> str fails { Error } {
+    let f: [u8] = fmt
+    let b: std.text.Builder = std.text.Builder.with_capacity(f.len() + 16u64)
+    let p: u64 = 0u64
+
+    while p < f.len() {
+        let ch: u8 = f[p]
+        if ch != 37u8 {
+            // Preserve UTF-8 literals verbatim by copying raw bytes until next `%`.
+            let start: u64 = p
+            while p < f.len() && f[p] != 37u8 {
+                p += 1u64
+            }
+            b.push_str_range(fmt, start, p - start)
+            continue
+        }
+        p += 1u64
+        if p >= f.len() {
+            fail .Format { kind: .InvalidSpecifier }
+        }
+
+        // Parse optional flags: `-`, `_`, `0`, `^`, `#`
+        let pad_override: u8 = 255u8 // 255=default, 0=none, 48='0', 32=' '
+        let flag_upper: bool = false
+        let flag_swap: bool = false
+        let dot_flag: bool = false
+        let has_width: bool = false
+        let width: u64 = 0u64
+        let colons: u8 = 0u8
+
+        while p < f.len() {
+            let fc: u8 = f[p]
+            if fc == 45u8 {
+                pad_override = 0u8
+                p += 1u64
+            } else if fc == 95u8 {
+                pad_override = 32u8
+                p += 1u64
+            } else if fc == 48u8 && !has_width {
+                pad_override = 48u8
+                p += 1u64
+            } else if fc == 94u8 {
+                flag_upper = true
+                p += 1u64
+            } else if fc == 35u8 {
+                flag_swap = true
+                p += 1u64
+            } else {
+                break
+            }
+        }
+        if p < f.len() && f[p] == 46u8 {
+            dot_flag = true
+            p += 1u64
+        }
+        while p < f.len() && is_ascii_digit(f[p]) {
+            has_width = true
+            width = width * 10u64 + (f[p] - 48u8).to_u64()
+            if width > 255u64 {
+                fail .Format { kind: .InvalidSpecifier }
+            }
+            p += 1u64
+        }
+        while p < f.len() && f[p] == 58u8 && colons < 3u8 {
+            colons += 1u8
+            p += 1u64
+        }
+        if p >= f.len() {
+            fail .Format { kind: .InvalidSpecifier }
+        }
+        let spec: u8 = f[p]
+        p += 1u64
+
+        let clamped_w: u64 = if width > 20u64 { 20u64 } else { width }
+
+        if spec == 37u8 {
+            b.push_byte(37u8)
+        } else if spec == 110u8 {
+            b.push_byte(10u8)
+        } else if spec == 116u8 {
+            b.push_byte(9u8)
+        } else if spec == 89u8 {
+            // %Y: 4-digit year
+            let .Some(y) = tm.year else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 4u64 }
+            if y < 0i16 && pad == 48u8 && !has_width {
+                b.push_byte(45u8)
+                push_padded_u64(mut b, (-y.to_i64()).to_u64(), 4u64, 48u8)
+            } else {
+                push_signed_padded(mut b, y.to_i64(), w, pad)
+            }
+        } else if spec == 121u8 {
+            // %y: 2-digit year
+            let .Some(y) = tm.year else { fail .Format { kind: .MissingField } }
+            let yy: i64 = rem_euclid_i64(y.to_i64(), 100i64)
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, yy, w, pad)
+        } else if spec == 67u8 {
+            // %C: century (floor division by 100, no default padding per Jiff)
+            let .Some(y) = tm.year else { fail .Format { kind: .MissingField } }
+            let cent: i64 = y.to_i64() / 100i64
+            let pad: u8 = if pad_override == 255u8 { 0u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 0u64 }
+            push_signed_padded(mut b, cent, w, pad)
+        } else if spec == 109u8 {
+            // %m: month 01..12
+            let .Some(m) = tm.month else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, m.to_i64(), w, pad)
+        } else if spec == 100u8 {
+            // %d: day 01..31
+            let .Some(d) = tm.day else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, d.to_i64(), w, pad)
+        } else if spec == 101u8 {
+            // %e: space-padded day ` 1`..`31`
+            let .Some(d) = tm.day else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 32u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, d.to_i64(), w, pad)
+        } else if spec == 72u8 || spec == 107u8 {
+            // %H (0-padded) / %k (space-padded): 24h hour
+            let .Some(h) = tm.hour else { fail .Format { kind: .MissingField } }
+            let def_pad: u8 = if spec == 72u8 { 48u8 } else { 32u8 }
+            let pad: u8 = if pad_override == 255u8 { def_pad } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, h.to_i64(), w, pad)
+        } else if spec == 73u8 || spec == 108u8 {
+            // %I (0-padded) / %l (space-padded): 12h hour 01..12
+            let .Some(h) = tm.hour else { fail .Format { kind: .MissingField } }
+            let h12: i64 = match h % 12i8 { 0i8 => 12i64, v => v.to_i64() }
+            let def_pad: u8 = if spec == 73u8 { 48u8 } else { 32u8 }
+            let pad: u8 = if pad_override == 255u8 { def_pad } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, h12, w, pad)
+        } else if spec == 77u8 {
+            // %M: minute 00..59
+            let .Some(m) = tm.minute else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, m.to_i64(), w, pad)
+        } else if spec == 83u8 {
+            // %S: second 00..59
+            let .Some(s) = tm.second else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, s.to_i64(), w, pad)
+        } else if spec == 102u8 {
+            // %f, %.f, %3f, %6f, %9f, %.3f, ...
+            let .Some(ns) = tm.nanosecond else { fail .Format { kind: .MissingField } }
+            let prec: Option<u64> = if has_width { .Some(width) } else { .None }
+            push_strftime_fraction(mut b, ns, dot_flag, prec)
+        } else if spec == 78u8 {
+            // %N: alias for %9f
+            let .Some(ns) = tm.nanosecond else { fail .Format { kind: .MissingField } }
+            push_strftime_fraction(mut b, ns, dot_flag, .Some(9u64))
+        } else if spec == 112u8 {
+            // %p: AM / PM
+            let .Some(h) = tm.hour else { fail .Format { kind: .MissingField } }
+            let txt: str = if h >= 12i8 { "PM" } else { "AM" }
+            push_str_cased(mut b, txt, flag_upper, flag_swap)
+        } else if spec == 80u8 {
+            // %P: am / pm
+            let .Some(h) = tm.hour else { fail .Format { kind: .MissingField } }
+            let txt: str = if h >= 12i8 { "pm" } else { "am" }
+            push_str_cased(mut b, txt, flag_upper, flag_swap)
+        } else if spec == 97u8 {
+            // %a: abbreviated weekday
+            let .Some(wd) = tm.weekday else { fail .Format { kind: .MissingField } }
+            push_str_cased(mut b, wd.short_name(), flag_upper, flag_swap)
+        } else if spec == 65u8 {
+            // %A: full weekday
+            let .Some(wd) = tm.weekday else { fail .Format { kind: .MissingField } }
+            push_str_cased(mut b, wd.long_name(), flag_upper, flag_swap)
+        } else if spec == 98u8 || spec == 104u8 {
+            // %b / %h: abbreviated month
+            let .Some(m) = tm.month else { fail .Format { kind: .MissingField } }
+            push_str_cased(mut b, month_short_name(m), flag_upper, flag_swap)
+        } else if spec == 66u8 {
+            // %B: full month
+            let .Some(m) = tm.month else { fail .Format { kind: .MissingField } }
+            push_str_cased(mut b, month_long_name(m), flag_upper, flag_swap)
+        } else if spec == 106u8 {
+            // %j: day of year 001..366
+            let .Some(doy) = tm.day_of_year else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 3u64 }
+            push_signed_padded(mut b, doy.to_i64(), w, pad)
+        } else if spec == 117u8 {
+            // %u: ISO weekday 1..7 (Monday=1)
+            let .Some(wd) = tm.weekday else { fail .Format { kind: .MissingField } }
+            b.push_u64(wd.to_monday_one_offset().to_u64())
+        } else if spec == 119u8 {
+            // %w: Sunday=0..6
+            let .Some(wd) = tm.weekday else { fail .Format { kind: .MissingField } }
+            b.push_u64(wd.to_sunday_zero_offset().to_u64())
+        } else if spec == 86u8 {
+            // %V: ISO week number 01..53
+            let .Some(iw) = tm.iso_week else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, iw.to_i64(), w, pad)
+        } else if spec == 71u8 {
+            // %G: ISO week year
+            let .Some(iy) = tm.iso_week_year else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 4u64 }
+            push_signed_padded(mut b, iy.to_i64(), w, pad)
+        } else if spec == 103u8 {
+            // %g: 2-digit ISO week year
+            let .Some(iy) = tm.iso_week_year else { fail .Format { kind: .MissingField } }
+            let yy: i64 = rem_euclid_i64(iy.to_i64(), 100i64)
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, yy, w, pad)
+        } else if spec == 85u8 || spec == 87u8 {
+            // %U / %W: week number
+            let .Some(doy) = tm.day_of_year else { fail .Format { kind: .MissingField } }
+            let .Some(wd) = tm.weekday else { fail .Format { kind: .MissingField } }
+            let wn: i64 = posix_week_number(doy, wd, spec == 87u8)
+            let pad: u8 = if pad_override == 255u8 { 48u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 2u64 }
+            push_signed_padded(mut b, wn, w, pad)
+        } else if spec == 113u8 {
+            // %q: quarter 1..4
+            let .Some(m) = tm.month else { fail .Format { kind: .MissingField } }
+            let q: i8 = ((m - 1i8) / 3i8) + 1i8
+            b.push_u64(q.to_u64())
+        } else if spec == 70u8 {
+            // %F: %Y-%m-%d
+            let .Some(y) = tm.year else { fail .Format { kind: .MissingField } }
+            let .Some(m) = tm.month else { fail .Format { kind: .MissingField } }
+            let .Some(d) = tm.day else { fail .Format { kind: .MissingField } }
+            push_iso_year(mut b, y)
+            b.push_byte(45u8)
+            push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+            b.push_byte(45u8)
+            push_padded_u64(mut b, d.to_u64(), 2u64, 48u8)
+        } else if spec == 84u8 {
+            // %T: %H:%M:%S
+            let .Some(h) = tm.hour else { fail .Format { kind: .MissingField } }
+            let .Some(m) = tm.minute else { fail .Format { kind: .MissingField } }
+            let .Some(s) = tm.second else { fail .Format { kind: .MissingField } }
+            push_padded_u64(mut b, h.to_u64(), 2u64, 48u8)
+            b.push_byte(58u8)
+            push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+            b.push_byte(58u8)
+            push_padded_u64(mut b, s.to_u64(), 2u64, 48u8)
+        } else if spec == 82u8 {
+            // %R: %H:%M
+            let .Some(h) = tm.hour else { fail .Format { kind: .MissingField } }
+            let .Some(m) = tm.minute else { fail .Format { kind: .MissingField } }
+            push_padded_u64(mut b, h.to_u64(), 2u64, 48u8)
+            b.push_byte(58u8)
+            push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+        } else if spec == 68u8 {
+            // %D: %m/%d/%y
+            let .Some(y) = tm.year else { fail .Format { kind: .MissingField } }
+            let .Some(m) = tm.month else { fail .Format { kind: .MissingField } }
+            let .Some(d) = tm.day else { fail .Format { kind: .MissingField } }
+            let yy: u64 = rem_euclid_i64(y.to_i64(), 100i64).to_u64()
+            push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+            b.push_byte(47u8)
+            push_padded_u64(mut b, d.to_u64(), 2u64, 48u8)
+            b.push_byte(47u8)
+            push_padded_u64(mut b, yy, 2u64, 48u8)
+        } else if spec == 122u8 {
+            // %z, %:z, %::z, %:::z
+            let .Some(off) = tm.offset else { fail .Format { kind: .MissingField } }
+            push_strftime_offset(mut b, off, colons)
+        } else if spec == 115u8 {
+            // %s: Unix timestamp seconds
+            let .Some(ts_s) = tm.timestamp_secs else { fail .Format { kind: .MissingField } }
+            let pad: u8 = if pad_override == 255u8 { 0u8 } else { pad_override }
+            let w: u64 = if has_width { clamped_w } else { 0u64 }
+            push_signed_padded(mut b, ts_s, w, pad)
+        } else {
+            fail .Format { kind: .InvalidSpecifier }
+        }
+    }
+    b.finish()
+}
+
+/// Convenience `strftime` methods on `Date`, `Time`, `DateTime`, and `Timestamp`.
+@inline
+pub fn Date.strftime(d: Date, fmt: str) -> str fails { Error } {
+    BrokenDownTime.from_date(d).strftime(fmt)?
+}
+
+@inline
+pub fn Time.strftime(t: Time, fmt: str) -> str fails { Error } {
+    BrokenDownTime.from_time(t).strftime(fmt)?
+}
+
+@inline
+pub fn DateTime.strftime(dt: DateTime, fmt: str) -> str fails { Error } {
+    BrokenDownTime.from_datetime(dt).strftime(fmt)?
+}
+
+@inline
+pub fn Timestamp.strftime(ts: Timestamp, fmt: str) -> str fails { Error } {
+    BrokenDownTime.from_timestamp(ts, OFFSET_UTC).strftime(fmt)?
+}
+
+@inline
+pub fn Timestamp.strftime_with_offset(ts: Timestamp, offset: Offset, fmt: str) -> str fails { Error } {
+    BrokenDownTime.from_timestamp(ts, offset).strftime(fmt)?
+}
+
+// --- `strptime` Zero-Allocation Byte Parser ---
+
+/// Parse an unsigned integer of `1..=max_digits` digits from `buf[pos..]` (consumes at most `max_digits`).
+priv fn parse_bounded_u64(buf: [u8], pos: u64, max_digits: u64) -> (u64, u64) fails { Error } {
+    if pos >= buf.len() || !is_ascii_digit(buf[pos]) {
+        fail .Parse { kind: .InvalidDigit, at: pos }
+    }
+    let acc: u64 = 0u64
+    let p: u64 = pos
+    let count: u64 = 0u64
+    while p < buf.len() && count < max_digits && is_ascii_digit(buf[p]) {
+        acc = acc * 10u64 + (buf[p] - 48u8).to_u64()
+        p += 1u64
+        count += 1u64
+    }
+    (acc, p)
+}
+
+/// Parse an optional sign + `1..=max_digits` digits from `buf[pos..]`.
+priv fn parse_bounded_i64(buf: [u8], pos: u64, max_digits: u64) -> (i64, u64) fails { Error } {
+    if pos >= buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: pos }
+    }
+    let p: u64 = pos
+    let neg: bool = false
+    if buf[p] == 45u8 {
+        neg = true
+        p += 1u64
+    } else if buf[p] == 43u8 {
+        p += 1u64
+    }
+    let (v, np) = parse_bounded_u64(buf, p, max_digits)?
+    if neg {
+        (-(v.to_i64()), np)
+    } else {
+        (v.to_i64(), np)
+    }
+}
+
+/// Match case-insensitive English weekday name (full or 3-letter abbreviation) at `buf[pos..]`.
+priv fn parse_weekday_name(buf: [u8], pos: u64, allow_full: bool) -> (Weekday, u64) fails { Error } {
+    if allow_full {
+        if pos + 9u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 9u64, "wednesday") { return (.Wednesday, pos + 9u64) }
+        if pos + 8u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 8u64, "thursday") { return (.Thursday, pos + 8u64) }
+        if pos + 8u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 8u64, "saturday") { return (.Saturday, pos + 8u64) }
+        if pos + 7u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 7u64, "tuesday") { return (.Tuesday, pos + 7u64) }
+        if pos + 6u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 6u64, "monday") { return (.Monday, pos + 6u64) }
+        if pos + 6u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 6u64, "friday") { return (.Friday, pos + 6u64) }
+        if pos + 6u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 6u64, "sunday") { return (.Sunday, pos + 6u64) }
+    }
+    if pos + 3u64 <= buf.len() {
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "mon") { return (.Monday, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "tue") { return (.Tuesday, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "wed") { return (.Wednesday, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "thu") { return (.Thursday, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "fri") { return (.Friday, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "sat") { return (.Saturday, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "sun") { return (.Sunday, pos + 3u64) }
+    }
+    fail .Parse { kind: .InvalidSyntax, at: pos }
+}
+
+/// Match case-insensitive English month name (full or 3-letter abbreviation) at `buf[pos..]`.
+priv fn parse_month_name(buf: [u8], pos: u64, allow_full: bool) -> (i8, u64) fails { Error } {
+    if allow_full {
+        if pos + 9u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 9u64, "september") { return (9i8, pos + 9u64) }
+        if pos + 8u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 8u64, "february") { return (2i8, pos + 8u64) }
+        if pos + 8u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 8u64, "november") { return (11i8, pos + 8u64) }
+        if pos + 8u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 8u64, "december") { return (12i8, pos + 8u64) }
+        if pos + 7u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 7u64, "january") { return (1i8, pos + 7u64) }
+        if pos + 7u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 7u64, "october") { return (10i8, pos + 7u64) }
+        if pos + 6u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 6u64, "august") { return (8i8, pos + 6u64) }
+        if pos + 5u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 5u64, "march") { return (3i8, pos + 5u64) }
+        if pos + 5u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 5u64, "april") { return (4i8, pos + 5u64) }
+        if pos + 4u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 4u64, "june") { return (6i8, pos + 4u64) }
+        if pos + 4u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 4u64, "july") { return (7i8, pos + 4u64) }
+        if pos + 3u64 <= buf.len() && slice_eq_ascii_ci(buf, pos, pos + 3u64, "may") { return (5i8, pos + 3u64) }
+    }
+    if pos + 3u64 <= buf.len() {
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "jan") { return (1i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "feb") { return (2i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "mar") { return (3i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "apr") { return (4i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "may") { return (5i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "jun") { return (6i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "jul") { return (7i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "aug") { return (8i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "sep") { return (9i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "oct") { return (10i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "nov") { return (11i8, pos + 3u64) }
+        if slice_eq_ascii_ci(buf, pos, pos + 3u64, "dec") { return (12i8, pos + 3u64) }
+    }
+    fail .Parse { kind: .InvalidSyntax, at: pos }
+}
+
+/// Zero-allocation `strptime` parser taking `fmt` and `input` byte slices.
+pub fn strptime_bytes(fmt: [u8], input: [u8]) -> BrokenDownTime fails { Error } {
+    let tm: BrokenDownTime = BrokenDownTime.new()
+    let fp: u64 = 0u64
+    let ip: u64 = 0u64
+
+    while fp < fmt.len() {
+        let fc: u8 = fmt[fp]
+        if is_ascii_ws(fc) {
+            while fp < fmt.len() && is_ascii_ws(fmt[fp]) { fp += 1u64 }
+            while ip < input.len() && is_ascii_ws(input[ip]) { ip += 1u64 }
+            continue
+        }
+        if fc != 37u8 {
+            if ip >= input.len() || input[ip] != fc {
+                fail .Parse { kind: .InvalidSyntax, at: ip }
+            }
+            fp += 1u64
+            ip += 1u64
+            continue
+        }
+
+        fp += 1u64
+        if fp >= fmt.len() {
+            fail .Parse { kind: .InvalidFormatSpecifier, at: fp }
+        }
+        let dot_flag: bool = false
+        let has_width: bool = false
+        let width: u64 = 0u64
+        let colons: u8 = 0u8
+
+        while fp < fmt.len() && (fmt[fp] == 45u8 || fmt[fp] == 95u8 || (fmt[fp] == 48u8 && !has_width) || fmt[fp] == 94u8 || fmt[fp] == 35u8) {
+            fp += 1u64
+        }
+        if fp < fmt.len() && fmt[fp] == 46u8 {
+            dot_flag = true
+            fp += 1u64
+        }
+        while fp < fmt.len() && is_ascii_digit(fmt[fp]) {
+            has_width = true
+            width = width * 10u64 + (fmt[fp] - 48u8).to_u64()
+            fp += 1u64
+        }
+        while fp < fmt.len() && fmt[fp] == 58u8 && colons < 3u8 {
+            colons += 1u8
+            fp += 1u64
+        }
+        if fp >= fmt.len() {
+            fail .Parse { kind: .InvalidFormatSpecifier, at: fp }
+        }
+        let spec: u8 = fmt[fp]
+        fp += 1u64
+
+        if spec == 37u8 {
+            if ip >= input.len() || input[ip] != 37u8 {
+                fail .Parse { kind: .InvalidSyntax, at: ip }
+            }
+            ip += 1u64
+        } else if spec == 110u8 || spec == 116u8 {
+            while ip < input.len() && is_ascii_ws(input[ip]) { ip += 1u64 }
+        } else if spec == 89u8 {
+            // %Y
+            let max_d: u64 = if has_width && width > 0u64 { width } else { 4u64 }
+            let (y, np) = parse_bounded_i64(input, ip, max_d)?
+            if y < YEAR_MIN.to_i64() || y > YEAR_MAX.to_i64() {
+                fail .OutOfRange { what: .Year, value: y }
+            }
+            tm = BrokenDownTime { year: .Some(y.to_i16()), ..tm }
+            ip = np
+        } else if spec == 121u8 {
+            // %y
+            let (yy, np) = parse_bounded_u64(input, ip, 2u64)?
+            tm = BrokenDownTime { year_two_digit: .Some(yy.to_i8()), ..tm }
+            ip = np
+        } else if spec == 67u8 {
+            // %C
+            let (cc, np) = parse_bounded_u64(input, ip, 2u64)?
+            tm = BrokenDownTime { century: .Some(cc.to_i8()), ..tm }
+            ip = np
+        } else if spec == 109u8 {
+            // %m
+            let max_d: u64 = if has_width && width > 0u64 { width } else { 2u64 }
+            let (m, np) = parse_bounded_u64(input, ip, max_d)?
+            if m < 1u64 || m > 12u64 { fail .OutOfRange { what: .Month, value: m.to_i64() } }
+            tm = BrokenDownTime { month: .Some(m.to_i8()), ..tm }
+            ip = np
+        } else if spec == 100u8 || spec == 101u8 {
+            // %d / %e (skip leading spaces for %e)
+            if spec == 101u8 {
+                while ip < input.len() && input[ip] == 32u8 { ip += 1u64 }
+            }
+            let max_d: u64 = if has_width && width > 0u64 { width } else { 2u64 }
+            let (d, np) = parse_bounded_u64(input, ip, max_d)?
+            if d < 1u64 || d > 31u64 { fail .OutOfRange { what: .Day, value: d.to_i64() } }
+            tm = BrokenDownTime { day: .Some(d.to_i8()), ..tm }
+            ip = np
+        } else if spec == 72u8 || spec == 107u8 {
+            // %H / %k
+            if spec == 107u8 {
+                while ip < input.len() && input[ip] == 32u8 { ip += 1u64 }
+            }
+            let (h, np) = parse_bounded_u64(input, ip, 2u64)?
+            if h > 23u64 { fail .OutOfRange { what: .Hour, value: h.to_i64() } }
+            tm = BrokenDownTime { hour: .Some(h.to_i8()), ..tm }
+            ip = np
+        } else if spec == 73u8 || spec == 108u8 {
+            // %I / %l
+            if spec == 108u8 {
+                while ip < input.len() && input[ip] == 32u8 { ip += 1u64 }
+            }
+            let (h12, np) = parse_bounded_u64(input, ip, 2u64)?
+            if h12 < 1u64 || h12 > 12u64 { fail .OutOfRange { what: .Hour12, value: h12.to_i64() } }
+            tm = BrokenDownTime { hour12: .Some(h12.to_i8()), ..tm }
+            ip = np
+        } else if spec == 77u8 {
+            // %M
+            let (m, np) = parse_bounded_u64(input, ip, 2u64)?
+            if m > 59u64 { fail .OutOfRange { what: .Minute, value: m.to_i64() } }
+            tm = BrokenDownTime { minute: .Some(m.to_i8()), ..tm }
+            ip = np
+        } else if spec == 83u8 {
+            // %S (clamps leap second 60 to 59)
+            let (s, np) = parse_bounded_u64(input, ip, 2u64)?
+            if s > 60u64 { fail .OutOfRange { what: .Second, value: s.to_i64() } }
+            let clamped: i8 = if s == 60u64 { 59i8 } else { s.to_i8() }
+            tm = BrokenDownTime { second: .Some(clamped), ..tm }
+            ip = np
+        } else if spec == 102u8 || spec == 78u8 {
+            // %f, %.f, %3f, %6f, %9f, %N
+            if dot_flag {
+                if ip < input.len() && input[ip] == 46u8 {
+                    let (ns, np) = parse_fraction_nanos(input, ip + 1u64)?
+                    tm = BrokenDownTime { nanosecond: .Some(ns), ..tm }
+                    ip = np
+                } else {
+                    tm = BrokenDownTime { nanosecond: .Some(0i32), ..tm }
+                }
+            } else {
+                let (ns, np) = parse_fraction_nanos(input, ip)?
+                tm = BrokenDownTime { nanosecond: .Some(ns), ..tm }
+                ip = np
+            }
+        } else if spec == 112u8 || spec == 80u8 {
+            // %p / %P (case-insensitive AM/PM)
+            if ip + 2u64 > input.len() { fail .Parse { kind: .UnexpectedEof, at: ip } }
+            if slice_eq_ascii_ci(input, ip, ip + 2u64, "am") {
+                tm = BrokenDownTime { is_pm: .Some(false), ..tm }
+            } else if slice_eq_ascii_ci(input, ip, ip + 2u64, "pm") {
+                tm = BrokenDownTime { is_pm: .Some(true), ..tm }
+            } else {
+                fail .Parse { kind: .InvalidSyntax, at: ip }
+            }
+            ip += 2u64
+        } else if spec == 97u8 || spec == 65u8 {
+            let (wd, np) = parse_weekday_name(input, ip, true)?
+            tm = BrokenDownTime { weekday: .Some(wd), ..tm }
+            ip = np
+        } else if spec == 98u8 || spec == 66u8 || spec == 104u8 {
+            let (m, np) = parse_month_name(input, ip, true)?
+            tm = BrokenDownTime { month: .Some(m), ..tm }
+            ip = np
+        } else if spec == 106u8 {
+            // %j: day of year 001..366
+            let (doy, np) = parse_bounded_u64(input, ip, 3u64)?
+            if doy < 1u64 || doy > 366u64 { fail .OutOfRange { what: .DayOfYear, value: doy.to_i64() } }
+            tm = BrokenDownTime { day_of_year: .Some(doy.to_i16()), ..tm }
+            ip = np
+        } else if spec == 117u8 {
+            // %u: 1..7
+            let (n, np) = parse_bounded_u64(input, ip, 1u64)?
+            let wd: Weekday = Weekday.from_monday_one_offset(n.to_i8())?
+            tm = BrokenDownTime { weekday: .Some(wd), ..tm }
+            ip = np
+        } else if spec == 119u8 {
+            // %w: 0..6
+            let (n, np) = parse_bounded_u64(input, ip, 1u64)?
+            let wd: Weekday = Weekday.from_sunday_zero_offset(n.to_i8())?
+            tm = BrokenDownTime { weekday: .Some(wd), ..tm }
+            ip = np
+        } else if spec == 86u8 {
+            // %V: ISO week 01..53
+            let (iw, np) = parse_bounded_u64(input, ip, 2u64)?
+            if iw < 1u64 || iw > 53u64 { fail .OutOfRange { what: .IsoWeek, value: iw.to_i64() } }
+            tm = BrokenDownTime { iso_week: .Some(iw.to_i8()), ..tm }
+            ip = np
+        } else if spec == 71u8 {
+            // %G: ISO week year
+            let (iy, np) = parse_bounded_i64(input, ip, 4u64)?
+            if iy < YEAR_MIN.to_i64() || iy > YEAR_MAX.to_i64() {
+                fail .OutOfRange { what: .IsoYear, value: iy }
+            }
+            tm = BrokenDownTime { iso_week_year: .Some(iy.to_i16()), ..tm }
+            ip = np
+        } else if spec == 70u8 {
+            // %F: %Y-%m-%d
+            let (d, np) = parse_date_prefix(input, ip)?
+            tm = BrokenDownTime {
+                year: .Some(d.year),
+                month: .Some(d.month),
+                day: .Some(d.day),
+                ..tm
+            }
+            ip = np
+        } else if spec == 84u8 {
+            // %T: %H:%M:%S
+            let (h, p1) = parse_bounded_u64(input, ip, 2u64)?
+            if p1 >= input.len() || input[p1] != 58u8 { fail .Parse { kind: .InvalidTime, at: p1 } }
+            let (m, p2) = parse_bounded_u64(input, p1 + 1u64, 2u64)?
+            if p2 >= input.len() || input[p2] != 58u8 { fail .Parse { kind: .InvalidTime, at: p2 } }
+            let (s, p3) = parse_bounded_u64(input, p2 + 1u64, 2u64)?
+            let clamped_s: i8 = if s == 60u64 { 59i8 } else { s.to_i8() }
+            let t: Time = Time.new(h.to_i8(), m.to_i8(), clamped_s, 0i32)?
+            tm = BrokenDownTime { hour: .Some(t.hour), minute: .Some(t.minute), second: .Some(t.second), ..tm }
+            ip = p3
+        } else if spec == 82u8 {
+            // %R: %H:%M
+            let (h, p1) = parse_bounded_u64(input, ip, 2u64)?
+            if p1 >= input.len() || input[p1] != 58u8 { fail .Parse { kind: .InvalidTime, at: p1 } }
+            let (m, p2) = parse_bounded_u64(input, p1 + 1u64, 2u64)?
+            let t: Time = Time.new(h.to_i8(), m.to_i8(), 0i8, 0i32)?
+            tm = BrokenDownTime { hour: .Some(t.hour), minute: .Some(t.minute), ..tm }
+            ip = p2
+        } else if spec == 68u8 {
+            // %D: %m/%d/%y
+            let (m, p1) = parse_bounded_u64(input, ip, 2u64)?
+            if p1 >= input.len() || input[p1] != 47u8 { fail .Parse { kind: .InvalidDate, at: p1 } }
+            let (d, p2) = parse_bounded_u64(input, p1 + 1u64, 2u64)?
+            if p2 >= input.len() || input[p2] != 47u8 { fail .Parse { kind: .InvalidDate, at: p2 } }
+            let (yy, p3) = parse_bounded_u64(input, p2 + 1u64, 2u64)?
+            tm = BrokenDownTime { month: .Some(m.to_i8()), day: .Some(d.to_i8()), year_two_digit: .Some(yy.to_i8()), ..tm }
+            ip = p3
+        } else if spec == 122u8 {
+            // %z, %:z, %::z, %:::z
+            let (off, _, np) = parse_offset_prefix(input, ip, true, true)?
+            tm = BrokenDownTime { offset: .Some(off), ..tm }
+            ip = np
+        } else if spec == 115u8 {
+            // %s: Unix epoch seconds
+            let (s, np) = parse_bounded_i64(input, ip, 19u64)?
+            if s < TIMESTAMP_MIN_SECS || s > TIMESTAMP_MAX_SECS {
+                fail .OutOfRange { what: .TimestampSeconds, value: s }
+            }
+            tm = BrokenDownTime { timestamp_secs: .Some(s), ..tm }
+            ip = np
+        } else {
+            fail .Parse { kind: .InvalidFormatSpecifier, at: fp - 1u64 }
+        }
+    }
+
+    if ip != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: ip }
+    }
+    tm
+}
+
+@inline
+pub fn strptime(fmt: str, input: str) -> BrokenDownTime fails { Error } {
+    strptime_bytes(fmt, input)?
+}
+
+@inline
+pub fn Date.strptime(fmt: str, input: str) -> Date fails { Error } {
+    strptime_bytes(fmt, input)?.to_date()?
+}
+
+@inline
+pub fn Time.strptime(fmt: str, input: str) -> Time fails { Error } {
+    strptime_bytes(fmt, input)?.to_time()?
+}
+
+@inline
+pub fn DateTime.strptime(fmt: str, input: str) -> DateTime fails { Error } {
+    strptime_bytes(fmt, input)?.to_datetime()?
+}
+
+@inline
+pub fn Timestamp.strptime(fmt: str, input: str) -> Timestamp fails { Error } {
+    strptime_bytes(fmt, input)?.to_timestamp()?
+}
+
+// --- RFC 2822 & RFC 9110 Parser and Formatter ---
+
+/// Result of parsing an RFC 2822 datetime string (`Wed, 30 Dec 2026 19:57:28 +0000`).
+@derive(Copy, Eq, Hash)
+pub struct ParsedRfc2822 {
+    pub datetime: DateTime,
+    pub offset: Offset,
+    pub timestamp: Timestamp,
+}
+
+/// Skip RFC 2822 folding whitespace (SP, HTAB, CR, LF).
+@inline
+priv fn skip_fws(buf: [u8], pos: u64) -> u64 {
+    let p: u64 = pos
+    while p < buf.len() && is_ascii_ws(buf[p]) {
+        p += 1u64
+    }
+    p
+}
+
+/// Skip trailing RFC 2822 whitespace and balanced nested `(comment)` blocks.
+priv fn skip_rfc2822_trailing(buf: [u8], pos: u64) -> u64 fails { Error } {
+    let p: u64 = skip_fws(buf, pos)
+    while p < buf.len() && buf[p] == 40u8 {
+        let depth: u64 = 1u64
+        p += 1u64
+        while p < buf.len() && depth > 0u64 {
+            let b: u8 = buf[p]
+            if b == 92u8 {
+                // Escaped quoted-pair inside comment.
+                p += 2u64
+                if p > buf.len() {
+                    fail .Parse { kind: .UnexpectedEof, at: buf.len() }
+                }
+            } else if b == 40u8 {
+                depth += 1u64
+                p += 1u64
+            } else if b == 41u8 {
+                depth -= 1u64
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        }
+        if depth != 0u64 {
+            fail .Parse { kind: .UnexpectedEof, at: buf.len() }
+        }
+        p = skip_fws(buf, p)
+    }
+    p
+}
+
+/// Parse an RFC 2822 numeric (`+0000`, `-0400`) or obsolete named time zone (`GMT`, `UTC`, `EST`, ...).
+priv fn parse_rfc2822_offset(buf: [u8], pos: u64) -> (Offset, u64) fails { Error } {
+    if pos >= buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: pos }
+    }
+    let c: u8 = buf[pos]
+    if c == 43u8 || c == 45u8 {
+        let neg: bool = c == 45u8
+        let hh: i8 = parse_fixed_digits(buf, pos + 1u64, 2u64)?.to_i8()
+        let mm: i8 = parse_fixed_digits(buf, pos + 3u64, 2u64)?.to_i8()
+        let off: Offset = Offset.from_hms(neg, hh, mm, 0i8)?
+        return (off, pos + 5u64)
+    }
+    // Collect alphabetic obsolete zone token.
+    let start: u64 = pos
+    let p: u64 = pos
+    while p < buf.len() && is_ascii_alpha(buf[p]) {
+        p += 1u64
+    }
+    let len: u64 = p - start
+    if len == 0u64 {
+        fail .Parse { kind: .InvalidOffset, at: pos }
+    }
+    if slice_eq_ascii_ci(buf, start, p, "gmt") || slice_eq_ascii_ci(buf, start, p, "ut") || slice_eq_ascii_ci(buf, start, p, "utc") {
+        return (OFFSET_UTC, p)
+    }
+    if slice_eq_ascii_ci(buf, start, p, "edt") { return (Offset.from_hours(-4i8)?, p) }
+    if slice_eq_ascii_ci(buf, start, p, "est") || slice_eq_ascii_ci(buf, start, p, "cdt") { return (Offset.from_hours(-5i8)?, p) }
+    if slice_eq_ascii_ci(buf, start, p, "cst") || slice_eq_ascii_ci(buf, start, p, "mdt") { return (Offset.from_hours(-6i8)?, p) }
+    if slice_eq_ascii_ci(buf, start, p, "mst") || slice_eq_ascii_ci(buf, start, p, "pdt") { return (Offset.from_hours(-7i8)?, p) }
+    if slice_eq_ascii_ci(buf, start, p, "pst") { return (Offset.from_hours(-8i8)?, p) }
+    // RFC 2822 §4.3 military single-letter zones (A-I, K-Z) evaluate to -0000 (UTC).
+    if len == 1u64 && to_ascii_lower(buf[start]) != 106u8 {
+        return (OFFSET_UTC, p)
+    }
+    fail .Parse { kind: .InvalidOffset, at: start }
+}
+
+/// Core zero-allocation RFC 2822 byte parser.
+priv fn parse_rfc2822_impl(input: [u8], relaxed_weekday: bool) -> ParsedRfc2822 fails { Error } {
+    let p: u64 = skip_fws(input, 0u64)
+    if p >= input.len() {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+
+    // Optional leading day-of-week + comma (`Wed, `).
+    let parsed_wd: Option<Weekday> = .None
+    if is_ascii_alpha(input[p]) {
+        let (wd, after_wd) = parse_weekday_name(input, p, false)?
+        let p_comma: u64 = skip_fws(input, after_wd)
+        if p_comma >= input.len() || input[p_comma] != 44u8 {
+            fail .Parse { kind: .InvalidSyntax, at: p_comma }
+        }
+        parsed_wd = .Some(wd)
+        p = skip_fws(input, p_comma + 1u64)
+    }
+
+    // 1-2 digit day of month.
+    let (day_u64, p_day) = parse_bounded_u64(input, p, 2u64)?
+    p = skip_fws(input, p_day)
+    if p == p_day {
+        fail .Parse { kind: .InvalidSyntax, at: p }
+    }
+
+    // 3-letter English month name.
+    let (month, p_mon) = parse_month_name(input, p, false)?
+    p = skip_fws(input, p_mon)
+    if p == p_mon {
+        fail .Parse { kind: .InvalidSyntax, at: p }
+    }
+
+    // Year (RFC 2822 §4.3: 2-digit 00..49 => 2000..2049, 50..99 => 1950..1999; 3-digit => +1900; 4-digit exact).
+    let y_start: u64 = p
+    let (y_raw, p_year) = parse_var_digits(input, p, 4u64)?
+    let y_digits: u64 = p_year - y_start
+    let year: i16 = if y_digits == 4u64 {
+        y_raw.to_i16()
+    } else if y_digits == 3u64 {
+        (1900u64 + y_raw).to_i16()
+    } else if y_digits == 2u64 {
+        if y_raw < 50u64 { (2000u64 + y_raw).to_i16() } else { (1900u64 + y_raw).to_i16() }
+    } else {
+        fail .Parse { kind: .InvalidDate, at: y_start }
+    }
+    let d: Date = Date.new(year, month, day_u64.to_i8())?
+    if !relaxed_weekday {
+        if parsed_wd is .Some(wd) {
+            if d.weekday() != wd {
+                fail .Parse { kind: .WeekdayMismatch, at: 0u64 }
+            }
+        }
+    }
+
+    p = skip_fws(input, p_year)
+    if p == p_year {
+        fail .Parse { kind: .InvalidSyntax, at: p }
+    }
+
+    // Time: `HH:MM[:SS]`
+    let hh: i8 = parse_fixed_digits(input, p, 2u64)?.to_i8()
+    p += 2u64
+    if p >= input.len() || input[p] != 58u8 {
+        fail .Parse { kind: .InvalidTime, at: p }
+    }
+    p += 1u64
+    let mm: i8 = parse_fixed_digits(input, p, 2u64)?.to_i8()
+    p += 2u64
+    let ss: i8 = 0i8
+    if p < input.len() && input[p] == 58u8 {
+        p += 1u64
+        ss = parse_fixed_digits(input, p, 2u64)?.to_i8()
+        if ss == 60i8 {
+            ss = 59i8
+        }
+        p += 2u64
+    }
+    let t: Time = Time.new(hh, mm, ss, 0i32)?
+
+    let after_time_ws: u64 = skip_fws(input, p)
+    if after_time_ws == p {
+        fail .Parse { kind: .InvalidOffset, at: p }
+    }
+    let (off, p_off) = parse_rfc2822_offset(input, after_time_ws)?
+    let end: u64 = skip_rfc2822_trailing(input, p_off)?
+    if end != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: end }
+    }
+
+    let dt: DateTime = DateTime { date: d, time: t }
+    let ts: Timestamp = Timestamp.from_datetime(dt, off)?
+    ParsedRfc2822 { datetime: dt, offset: off, timestamp: ts }
+}
+
+/// Parse an RFC 2822 byte slice with strict weekday validation (zero heap allocations).
+@inline
+pub fn parse_rfc2822_bytes(input: [u8]) -> ParsedRfc2822 fails { Error } {
+    parse_rfc2822_impl(input, false)?
+}
+
+/// Parse an RFC 2822 byte slice ignoring weekday-vs-date mismatches.
+@inline
+pub fn parse_rfc2822_relaxed_bytes(input: [u8]) -> ParsedRfc2822 fails { Error } {
+    parse_rfc2822_impl(input, true)?
+}
+
+/// Parse an RFC 2822 datetime string (`Wed, 30 Dec 2026 19:57:28 +0000`).
+@inline
+pub fn parse_rfc2822(input: str) -> ParsedRfc2822 fails { Error } {
+    parse_rfc2822_impl(input, false)?
+}
+
+/// Parse an RFC 2822 datetime string directly into a `Timestamp`.
+@inline
+pub fn parse_rfc2822_timestamp(input: str) -> Timestamp fails { Error } {
+    parse_rfc2822_impl(input, false)?.timestamp
+}
+
+/// Format `(ts, offset)` as an RFC 2822 datetime (`Wed, 30 Dec 2026 19:57:28 +0000`).
+pub fn format_rfc2822(ts: Timestamp, offset: Offset) -> str fails { Error } {
+    let dt: DateTime = ts.to_datetime(offset)
+    if dt.date.year < 0i16 {
+        fail .Format { kind: .NegativeYearUnsupported }
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    b.push_str(dt.date.weekday().short_name())
+    b.push_str(", ")
+    push_padded_u64(mut b, dt.date.day.to_u64(), 2u64, 48u8)
+    b.push_byte(32u8)
+    b.push_str(month_short_name(dt.date.month))
+    b.push_byte(32u8)
+    push_padded_u64(mut b, dt.date.year.to_u64(), 4u64, 48u8)
+    b.push_byte(32u8)
+    push_padded_u64(mut b, dt.time.hour.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.minute.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.second.to_u64(), 2u64, 48u8)
+    b.push_byte(32u8)
+    // Round offset to nearest minute if it has non-zero sub-minute seconds.
+    let rounded_off: Offset = if (offset.seconds % 60i32) == 0i32 {
+        offset
+    } else {
+        offset.round(RoundOptions.new().smallest(.Minute).mode(.HalfExpand))?
+    }
+    let (neg, h, m, _) = rounded_off.parts()
+    b.push_byte(if neg { 45u8 } else { 43u8 })
+    push_padded_u64(mut b, h.to_u64(), 2u64, 48u8)
+    push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+    b.finish()
+}
+
+/// Format a UTC `Timestamp` as RFC 2822 (`Wed, 30 Dec 2026 19:57:28 +0000`).
+@inline
+pub fn format_rfc2822_utc(ts: Timestamp) -> str fails { Error } {
+    format_rfc2822(ts, OFFSET_UTC)?
+}
+
+/// Format a UTC `Timestamp` as RFC 9110 HTTP-date (`Wed, 30 Dec 2026 19:57:28 GMT`).
+pub fn format_rfc9110(ts: Timestamp) -> str fails { Error } {
+    let dt: DateTime = ts.to_datetime(OFFSET_UTC)
+    if dt.date.year < 0i16 {
+        fail .Format { kind: .NegativeYearUnsupported }
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(30u64)
+    b.push_str(dt.date.weekday().short_name())
+    b.push_str(", ")
+    push_padded_u64(mut b, dt.date.day.to_u64(), 2u64, 48u8)
+    b.push_byte(32u8)
+    b.push_str(month_short_name(dt.date.month))
+    b.push_byte(32u8)
+    push_padded_u64(mut b, dt.date.year.to_u64(), 4u64, 48u8)
+    b.push_byte(32u8)
+    push_padded_u64(mut b, dt.time.hour.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.minute.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.second.to_u64(), 2u64, 48u8)
+    b.push_str(" GMT")
+    b.finish()
+}

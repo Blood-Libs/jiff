@@ -1,0 +1,198 @@
+/// Error types for calendar bounds, arithmetic overflow, unit/rounding configuration,
+/// and ISO 8601 / RFC 9557 / Friendly / strptime / RFC 2822 parsing and formatting.
+/// All error values are `@derive(Copy)` so failing hot-path parsers allocate zero heap memory.
+namespace jiff
+
+/// Identifies which temporal component violated its supported range.
+@derive(Copy, Eq, Hash, Show)
+pub enum RangeField {
+    Year,
+    Month,
+    Day,
+    DayOfYear,
+    DayOfYearNoLeap,
+    Hour,
+    Minute,
+    Second,
+    Nanosecond,
+    IsoYear,
+    IsoWeek,
+    Weekday,
+    OffsetSeconds,
+    OffsetHours,
+    OffsetMinutes,
+    EpochDays,
+    TimestampSeconds,
+    TimestampMillis,
+    TimestampMicros,
+    TimestampNanos,
+    DurationSeconds,
+    DurationNanos,
+    SpanYears,
+    SpanMonths,
+    SpanWeeks,
+    SpanDays,
+    SpanHours,
+    SpanMinutes,
+    SpanSeconds,
+    SpanMillis,
+    SpanMicros,
+    SpanNanos,
+    Increment,
+    NthWeekday,
+    NthWeekdayOfMonth,
+    Hour12,
+}
+
+/// Reason a unit or rounding configuration was rejected.
+@derive(Copy, Eq, Hash, Show)
+pub enum UnitErrorKind {
+    SmallestLargerThanLargest,
+    UnsupportedUnit,
+    IncrementMustDivide,
+    CalendarUnitRequiresRelative,
+    CalendarUnitUnsupported,
+}
+
+/// Specific syntax or semantic failure encountered while parsing temporal text.
+@derive(Copy, Eq, Hash, Show)
+pub enum ParseErrorKind {
+    Empty,
+    UnexpectedEof,
+    InvalidSyntax,
+    InvalidDigit,
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+    InvalidIsoWeek,
+    InvalidAnnotation,
+    UnsupportedCriticalAnnotation,
+    InvalidDuration,
+    InvalidUnit,
+    DuplicateUnit,
+    OutOfOrderUnit,
+    FractionOnCalendarUnit,
+    ConflictingSign,
+    TrailingBytes,
+    WeekdayMismatch,
+    InvalidFormatSpecifier,
+    MissingRequiredField,
+    AmbiguousHour12,
+    CivilDateTimeZulu,
+    DurationOverflow,
+}
+
+/// Specific failure encountered while formatting temporal values.
+@derive(Copy, Eq, Hash, Show)
+pub enum FormatErrorKind {
+    MissingField,
+    InvalidSpecifier,
+    NegativeYearUnsupported,
+    OffsetRangeUnsupported,
+}
+
+/// Unified, zero-allocation (`@derive(Copy)`) error type for `jiff`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    /// A component value fell outside the supported Jiff / Temporal range.
+    OutOfRange { pub what: RangeField, pub value: i64 },
+    /// Checked temporal or duration arithmetic overflowed representable bounds.
+    Overflow,
+    /// Attempted division by zero on a duration.
+    DivisionByZero,
+    /// Invalid unit or rounding configuration.
+    InvalidUnitConfig { pub kind: UnitErrorKind },
+    /// Failed to parse a temporal string or byte slice at byte offset `at`.
+    Parse { pub kind: ParseErrorKind, pub at: u64 },
+    /// Failed to format a temporal value with the requested formatter.
+    Format { pub kind: FormatErrorKind },
+}
+
+/// Format a `RangeField` name for diagnostics.
+priv fn range_field_name(f: RangeField) -> str {
+    match f {
+        .Year => "year",
+        .Month => "month",
+        .Day => "day",
+        .DayOfYear => "day-of-year",
+        .DayOfYearNoLeap => "day-of-year (no leap)",
+        .Hour => "hour",
+        .Minute => "minute",
+        .Second => "second",
+        .Nanosecond => "nanosecond",
+        .IsoYear => "iso-year",
+        .IsoWeek => "iso-week",
+        .Weekday => "weekday",
+        .OffsetSeconds => "offset seconds",
+        .OffsetHours => "offset hours",
+        .OffsetMinutes => "offset minutes",
+        .EpochDays => "unix epoch days",
+        .TimestampSeconds => "timestamp seconds",
+        .TimestampMillis => "timestamp milliseconds",
+        .TimestampMicros => "timestamp microseconds",
+        .TimestampNanos => "timestamp nanoseconds",
+        .DurationSeconds => "duration seconds",
+        .DurationNanos => "duration nanoseconds",
+        .SpanYears => "span years",
+        .SpanMonths => "span months",
+        .SpanWeeks => "span weeks",
+        .SpanDays => "span days",
+        .SpanHours => "span hours",
+        .SpanMinutes => "span minutes",
+        .SpanSeconds => "span seconds",
+        .SpanMillis => "span milliseconds",
+        .SpanMicros => "span microseconds",
+        .SpanNanos => "span nanoseconds",
+        .Increment => "rounding increment",
+        .NthWeekday => "nth weekday",
+        .NthWeekdayOfMonth => "nth weekday of month",
+        .Hour12 => "12-hour clock hour",
+    }
+}
+
+/// Format an `Error` as a human-readable diagnostic message.
+pub fn Error.format(e: Error) -> str {
+    match e {
+        .OutOfRange { what, value } => "value ${value} out of range for ${range_field_name(what)}",
+        .Overflow => "temporal arithmetic overflow",
+        .DivisionByZero => "division by zero",
+        .InvalidUnitConfig { kind } => match kind {
+            .SmallestLargerThanLargest => "smallest unit cannot be larger than largest unit",
+            .UnsupportedUnit => "unsupported unit for this operation",
+            .IncrementMustDivide => "rounding increment must evenly divide the next unit boundary",
+            .CalendarUnitRequiresRelative => "calendar units require a relative reference datetime",
+            .CalendarUnitUnsupported => "calendar units are not supported for this type",
+        },
+        .Parse { kind, at } => match kind {
+            .Empty => "cannot parse empty temporal input",
+            .UnexpectedEof => "unexpected end of input at byte ${at}",
+            .InvalidSyntax => "invalid temporal syntax at byte ${at}",
+            .InvalidDigit => "expected ASCII digit at byte ${at}",
+            .InvalidDate => "invalid calendar date at byte ${at}",
+            .InvalidTime => "invalid clock time at byte ${at}",
+            .InvalidOffset => "invalid UTC offset at byte ${at}",
+            .InvalidIsoWeek => "invalid ISO 8601 week date at byte ${at}",
+            .InvalidAnnotation => "invalid RFC 9557 annotation at byte ${at}",
+            .UnsupportedCriticalAnnotation => "unsupported critical RFC 9557 annotation at byte ${at}",
+            .InvalidDuration => "invalid duration syntax at byte ${at}",
+            .InvalidUnit => "unrecognized duration unit at byte ${at}",
+            .DuplicateUnit => "duplicate duration unit at byte ${at}",
+            .OutOfOrderUnit => "duration units out of descending order at byte ${at}",
+            .FractionOnCalendarUnit => "fractional values are not allowed on calendar units at byte ${at}",
+            .ConflictingSign => "conflicting duration sign indicators at byte ${at}",
+            .TrailingBytes => "unexpected trailing bytes at byte ${at}",
+            .WeekdayMismatch => "parsed weekday disagrees with calendar date at byte ${at}",
+            .InvalidFormatSpecifier => "invalid format specifier at byte ${at}",
+            .MissingRequiredField => "missing required temporal field at byte ${at}",
+            .AmbiguousHour12 => "12-hour clock requires AM/PM meridiem at byte ${at}",
+            .CivilDateTimeZulu => "cannot parse Zulu 'Z' timestamp directly into civil datetime at byte ${at}",
+            .DurationOverflow => "parsed duration overflows supported bounds at byte ${at}",
+        },
+        .Format { kind } => match kind {
+            .MissingField => "required field missing for format specifier",
+            .InvalidSpecifier => "invalid strftime format specifier",
+            .NegativeYearUnsupported => "RFC 2822 cannot format negative years",
+            .OffsetRangeUnsupported => "offset seconds precision cannot be represented in this format",
+        },
+    }
+}

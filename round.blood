@@ -1,0 +1,470 @@
+/// Complete TC39 Temporal / Jiff 9-mode rounding engine (`RoundMode`) over
+/// `Time`, `DateTime`, `Timestamp`, `Offset`, `SignedDuration`, and `Span`.
+/// Uses exact 128-bit integer arithmetic (`I128`) with zero floating-point rounding drift.
+namespace jiff
+
+/// Maximum allowed rounding increment (`1_000_000_000`), matching Temporal & Jiff.
+pub const INCREMENT_MAX: i64 = 1_000_000_000i64
+
+/// All 9 TC39 Temporal / Jiff rounding modes.
+@derive(Copy, Eq, Hash, Show)
+pub enum RoundMode {
+    /// Round toward positive infinity (`+∞`).
+    Ceil,
+    /// Round toward negative infinity (`-∞`).
+    Floor,
+    /// Round away from zero (`Ceil` for positive, `Floor` for negative).
+    Expand,
+    /// Round toward zero (truncate fractional remainder).
+    Trunc,
+    /// Round to nearest; ties toward positive infinity.
+    HalfCeil,
+    /// Round to nearest; ties toward negative infinity.
+    HalfFloor,
+    /// Round to nearest; ties away from zero (schoolbook rounding; Jiff default).
+    HalfExpand,
+    /// Round to nearest; ties toward zero.
+    HalfTrunc,
+    /// Round to nearest; ties toward even multiple of the increment (banker's rounding).
+    HalfEven,
+}
+
+/// Rounding configuration for `Time`, `DateTime`, `Timestamp`, `Offset`, and `SignedDuration`.
+@derive(Copy, Eq, Hash, Show)
+pub struct RoundOptions {
+    pub smallest: Unit,
+    pub mode: RoundMode,
+    pub increment: i64,
+}
+
+/// Create default `RoundOptions` (`smallest: Nanosecond`, `mode: HalfExpand`, `increment: 1`).
+@inline
+pub fn RoundOptions.new() -> RoundOptions {
+    RoundOptions { smallest: .Nanosecond, mode: .HalfExpand, increment: 1i64 }
+}
+
+@inline
+pub fn RoundOptions.smallest(o: RoundOptions, unit: Unit) -> RoundOptions {
+    RoundOptions { smallest: unit, ..o }
+}
+
+@inline
+pub fn RoundOptions.mode(o: RoundOptions, mode: RoundMode) -> RoundOptions {
+    RoundOptions { mode, ..o }
+}
+
+@inline
+pub fn RoundOptions.increment(o: RoundOptions, increment: i64) -> RoundOptions {
+    RoundOptions { increment, ..o }
+}
+
+/// Rounding and rebalancing configuration for `Span`.
+@derive(Copy, Eq, Hash)
+pub struct SpanRound {
+    pub smallest: Unit,
+    pub largest: Option<Unit>,
+    pub mode: RoundMode,
+    pub increment: i64,
+    pub relative: Option<DateTime>,
+}
+
+/// Create default `SpanRound` (`smallest: Nanosecond`, `largest: None`, `mode: HalfExpand`, `increment: 1`, `relative: None`).
+@inline
+pub fn SpanRound.new() -> SpanRound {
+    SpanRound {
+        smallest: .Nanosecond,
+        largest: .None,
+        mode: .HalfExpand,
+        increment: 1i64,
+        relative: .None,
+    }
+}
+
+@inline
+pub fn SpanRound.smallest(o: SpanRound, unit: Unit) -> SpanRound {
+    SpanRound { smallest: unit, ..o }
+}
+
+@inline
+pub fn SpanRound.largest(o: SpanRound, unit: Unit) -> SpanRound {
+    SpanRound { largest: .Some(unit), ..o }
+}
+
+@inline
+pub fn SpanRound.mode(o: SpanRound, mode: RoundMode) -> SpanRound {
+    SpanRound { mode, ..o }
+}
+
+@inline
+pub fn SpanRound.increment(o: SpanRound, increment: i64) -> SpanRound {
+    SpanRound { increment, ..o }
+}
+
+@inline
+pub fn SpanRound.relative(o: SpanRound, dt: DateTime) -> SpanRound {
+    SpanRound { relative: .Some(dt), ..o }
+}
+
+@inline
+pub fn SpanRound.relative_date(o: SpanRound, d: Date) -> SpanRound {
+    SpanRound { relative: .Some(DateTime { date: d, time: TIME_MIN }), ..o }
+}
+
+// --- Core exact 128-bit Temporal RoundNumberToIncrement ---
+
+/// Round signed 128-bit `quantity` to a multiple of strictly positive `increment` (`inc > 0`)
+/// using `mode`, implementing TC39 Temporal `RoundNumberToIncrement` without overflow or drift.
+priv fn round_i128(mode: RoundMode, quantity: I128, inc: U128) -> I128 fails { Error } {
+    if u128_is_zero(inc) {
+        fail .OutOfRange { what: .Increment, value: 0i64 }
+    }
+    let (q_mag, r_mag) = u128_div_rem(quantity.mag, inc)?
+    if u128_is_zero(r_mag) {
+        return quantity
+    }
+    // Let remainder sign match quantity.neg (since r_mag > 0, quantity != 0).
+    let neg: bool = quantity.neg
+    // Compare 2 * r_mag against inc cleanly without overflow:
+    // If r_mag >= inc - r_mag => 2*r_mag >= inc!
+    let rem_complement: U128 = u128_sub_unchecked(inc, r_mag)
+    let tie: bool = r_mag == rem_complement
+    let expand_is_nearer: bool = r_mag > rem_complement
+    let q_is_odd: bool = (q_mag.lo & 1u64) == 1u64
+
+    let should_expand: bool = match mode {
+        .Ceil => !neg,
+        .Floor => neg,
+        .Expand => true,
+        .Trunc => false,
+        .HalfCeil => expand_is_nearer || (tie && !neg),
+        .HalfFloor => expand_is_nearer || (tie && neg),
+        .HalfExpand => expand_is_nearer || tie,
+        .HalfTrunc => expand_is_nearer,
+        .HalfEven => expand_is_nearer || (tie && q_is_odd),
+    }
+
+    let final_q: U128 = if should_expand {
+        u128_checked_add(q_mag, u128_from_u64(1u64))?
+    } else {
+        q_mag
+    }
+    // Multiply final_q * inc: inc fits in u64 in most cases, or use general check.
+    let res_mag: U128 = if inc.hi == 0u64 {
+        u128_checked_mul_u64(final_q, inc.lo)?
+    } else if final_q.hi == 0u64 {
+        u128_checked_mul_u64(inc, final_q.lo)?
+    } else {
+        fail .Overflow
+    }
+    i128_from_parts(neg, res_mag)
+}
+
+/// Round an `i64` quantity to a multiple of `inc > 0` using `mode`.
+pub fn RoundMode.round_i64(mode: RoundMode, quantity: i64, increment: i64) -> i64 fails { Error } {
+    if increment < 1i64 {
+        fail .OutOfRange { what: .Increment, value: increment }
+    }
+    let res: I128 = round_i128(mode, i128_from_i64(quantity), u128_from_u64(increment.to_u64()))?
+    i128_to_i64(res)?
+}
+
+/// Round a `SignedDuration` to a multiple of positive `inc_dur` using `mode`.
+priv fn round_duration_by(mode: RoundMode, qty: SignedDuration, inc_dur: SignedDuration) -> SignedDuration fails { Error } {
+    if !inc_dur.is_positive() {
+        fail .OutOfRange { what: .Increment, value: 0i64 }
+    }
+    let q128: I128 = i128_from_secs_nanos(qty.secs, qty.nanos)?
+    let inc128: I128 = i128_from_secs_nanos(inc_dur.secs, inc_dur.nanos)?
+    let rounded: I128 = round_i128(mode, q128, inc128.mag)?
+    let (s, n) = i128_to_secs_nanos(rounded)?
+    SignedDuration { secs: s, nanos: n }
+}
+
+/// Validate increment `1..=INCREMENT_MAX`.
+@inline
+priv fn check_increment_range(inc: i64) -> i64 fails { Error } {
+    if inc < 1i64 || inc > INCREMENT_MAX {
+        fail .OutOfRange { what: .Increment, value: inc }
+    }
+    inc
+}
+
+/// Validate increment strictly less than `must_divide` and dividing it evenly (for Time / DateTime / Span time units).
+@inline
+priv fn check_increment_strict_divides(inc: i64, must_divide: i64) -> i64 fails { Error } {
+    let v: i64 = check_increment_range(inc)?
+    if v >= must_divide || (must_divide % v) != 0i64 {
+        fail .InvalidUnitConfig { kind: .IncrementMustDivide }
+    }
+    v
+}
+
+/// Validate increment `<= must_divide` and dividing it evenly (for Timestamp).
+@inline
+priv fn check_increment_le_divides(inc: i64, must_divide: i64) -> i64 fails { Error } {
+    let v: i64 = check_increment_range(inc)?
+    if v > must_divide || (must_divide % v) != 0i64 {
+        fail .InvalidUnitConfig { kind: .IncrementMustDivide }
+    }
+    v
+}
+
+/// Next-unit divisor limit for sub-day clock units (`Nanosecond..=Hour`).
+@inline
+priv fn subday_must_divide(unit: Unit) -> i64 fails { Error } {
+    match unit {
+        .Nanosecond => 1_000i64,
+        .Microsecond => 1_000i64,
+        .Millisecond => 1_000i64,
+        .Second => 60i64,
+        .Minute => 60i64,
+        .Hour => 24i64,
+        _ => fail .InvalidUnitConfig { kind: .UnsupportedUnit },
+    }
+}
+
+/// Civil-day divisor maximum for `Timestamp.round` (`Nanosecond..=Hour`).
+@inline
+priv fn timestamp_day_max_divide(unit: Unit) -> i64 fails { Error } {
+    match unit {
+        .Nanosecond => NANOS_PER_DAY,
+        .Microsecond => MICROS_PER_DAY,
+        .Millisecond => MILLIS_PER_DAY,
+        .Second => SECS_PER_DAY,
+        .Minute => MINS_PER_DAY,
+        .Hour => HOURS_PER_DAY,
+        _ => fail .InvalidUnitConfig { kind: .UnsupportedUnit },
+    }
+}
+
+// --- Type-specific `.round(opts)` implementations ---
+
+/// Round a civil `Time` (`smallest in Nanosecond..=Hour`). Wraps 24:00:00 back to 00:00:00 per Jiff.
+pub fn Time.round(t: Time, opts: RoundOptions) -> Time fails { Error } {
+    let limit: i64 = subday_must_divide(opts.smallest)?
+    let inc: i64 = check_increment_strict_divides(opts.increment, limit)?
+    let unit_ns: i64 = opts.smallest.invariant_nanos()?
+    let step_ns: i64 = inc * unit_ns
+    let ns: i64 = t.to_nanoseconds_since_midnight()
+    let rounded: i64 = opts.mode.round_i64(ns, step_ns)?
+    if rounded >= NANOS_PER_DAY {
+        TIME_MIN
+    } else {
+        time_from_nanos_unchecked(rounded)
+    }
+}
+
+/// Round a civil `DateTime` (`smallest in Nanosecond..=Day`). Carries midnight rollover into `date.tomorrow()`.
+pub fn DateTime.round(dt: DateTime, opts: RoundOptions) -> DateTime fails { Error } {
+    if opts.smallest > .Day {
+        fail .InvalidUnitConfig { kind: .UnsupportedUnit }
+    }
+    let step_ns: i64 = if opts.smallest is .Day {
+        let inc: i64 = check_increment_range(opts.increment)?
+        if inc != 1i64 {
+            fail .InvalidUnitConfig { kind: .IncrementMustDivide }
+        }
+        NANOS_PER_DAY
+    } else {
+        let limit: i64 = subday_must_divide(opts.smallest)?
+        let inc: i64 = check_increment_strict_divides(opts.increment, limit)?
+        inc * opts.smallest.invariant_nanos()?
+    }
+    let ns: i64 = dt.time.to_nanoseconds_since_midnight()
+    let rounded: i64 = opts.mode.round_i64(ns, step_ns)?
+    if rounded >= NANOS_PER_DAY {
+        let next_date: Date = dt.date.tomorrow()?
+        DateTime { date: next_date, time: TIME_MIN }
+    } else {
+        DateTime { date: dt.date, time: time_from_nanos_unchecked(rounded) }
+    }
+}
+
+/// Round a `Timestamp` (`smallest in Nanosecond..=Hour`, increment divides one 24-hour civil day).
+pub fn Timestamp.round(ts: Timestamp, opts: RoundOptions) -> Timestamp fails { Error } {
+    let day_max: i64 = timestamp_day_max_divide(opts.smallest)?
+    let inc: i64 = check_increment_le_divides(opts.increment, day_max)?
+    let unit_ns: i64 = opts.smallest.invariant_nanos()?
+    let step_dur: SignedDuration = SignedDuration.from_nanos(unit_ns).checked_mul_i64(inc)?
+    let rounded: SignedDuration = round_duration_by(opts.mode, ts.as_duration(), step_dur)?
+    Timestamp.from_duration(rounded)?
+}
+
+/// Round a UTC `Offset` (`smallest in Second..=Hour`).
+pub fn Offset.round(o: Offset, opts: RoundOptions) -> Offset fails { Error } {
+    if opts.smallest < .Second || opts.smallest > .Hour {
+        fail .InvalidUnitConfig { kind: .UnsupportedUnit }
+    }
+    let inc: i64 = check_increment_range(opts.increment)?
+    let unit_secs: i64 = match opts.smallest {
+        .Second => 1i64,
+        .Minute => SECS_PER_MIN,
+        .Hour => SECS_PER_HOUR,
+        _ => fail .InvalidUnitConfig { kind: .UnsupportedUnit },
+    }
+    let step: i64 = inc.checked_mul(unit_secs) catch { std.Overflow {} => fail .Overflow }
+    let rounded: i64 = opts.mode.round_i64(o.seconds.to_i64(), step)?
+    if rounded < OFFSET_SECONDS_MIN.to_i64() || rounded > OFFSET_SECONDS_MAX.to_i64() {
+        fail .OutOfRange { what: .OffsetSeconds, value: rounded }
+    }
+    Offset { seconds: rounded.to_i32() }
+}
+
+/// Round a `SignedDuration` (`smallest in Nanosecond..=Hour`, any increment `1..=1_000_000_000`).
+pub fn SignedDuration.round(d: SignedDuration, opts: RoundOptions) -> SignedDuration fails { Error } {
+    if opts.smallest > .Hour {
+        fail .InvalidUnitConfig { kind: .CalendarUnitUnsupported }
+    }
+    let inc: i64 = check_increment_range(opts.increment)?
+    let unit_ns: i64 = opts.smallest.invariant_nanos()?
+    let step_dur: SignedDuration = SignedDuration.from_nanos(unit_ns).checked_mul_i64(inc)?
+    round_duration_by(opts.mode, d, step_dur)?
+}
+
+/// Helper: compare relative fraction `(end_ns - lo_ns) / (hi_ns - lo_ns)` against 1/2 using `RoundMode`
+/// to decide whether calendar unit `whole` expands to `whole + step` (where `step = +inc` or `-inc`).
+priv fn calendar_round_should_expand(
+    mode: RoundMode,
+    neg: bool,
+    whole_multiple_is_odd: bool,
+    rem_dur: SignedDuration,
+    bucket_dur: SignedDuration,
+) -> bool fails { Error } {
+    if rem_dur.is_zero() {
+        return false
+    }
+    let r128: U128 = i128_from_secs_nanos(rem_dur.secs, rem_dur.nanos)?.mag
+    let b128: U128 = i128_from_secs_nanos(bucket_dur.secs, bucket_dur.nanos)?.mag
+    if r128 >= b128 {
+        return true
+    }
+    let comp: U128 = u128_sub_unchecked(b128, r128)
+    let tie: bool = r128 == comp
+    let expand_is_nearer: bool = r128 > comp
+    match mode {
+        .Ceil => !neg,
+        .Floor => neg,
+        .Expand => true,
+        .Trunc => false,
+        .HalfCeil => expand_is_nearer || (tie && !neg),
+        .HalfFloor => expand_is_nearer || (tie && neg),
+        .HalfExpand => expand_is_nearer || tie,
+        .HalfTrunc => expand_is_nearer,
+        .HalfEven => expand_is_nearer || (tie && whole_multiple_is_odd),
+    }
+}
+
+/// Round and rebalance a `Span` according to `SpanRound` (supports all units `Nanosecond..=Year`,
+/// with optional `relative: DateTime` required whenever calendar units `Day..=Year` are involved
+/// in balancing/rounding variable-length calendar boundaries).
+pub fn Span.round(sp: Span, opts: SpanRound) -> Span fails { Error } {
+    let smallest: Unit = opts.smallest
+    let largest: Unit = match opts.largest {
+        .Some(l) => l,
+        .None => if sp.largest_unit() >= smallest { sp.largest_unit() } else { smallest },
+    }
+    if smallest > largest {
+        fail .InvalidUnitConfig { kind: .SmallestLargerThanLargest }
+    }
+
+    // Validate increment rules matching Jiff's `Increment::for_span`.
+    let inc: i64 = if smallest < .Day {
+        let limit: i64 = subday_must_divide(smallest)?
+        check_increment_strict_divides(opts.increment, limit)?
+    } else {
+        check_increment_range(opts.increment)?
+    }
+
+    // Invariant fast path: no years/months anywhere, and either no calendar units or no relative needed for <= Day when no Week/Month/Year.
+    let needs_relative: bool = sp.has_year_or_month_units()
+        || largest >= .Month
+        || smallest >= .Month
+        || (sp.has_calendar_units() && opts.relative is .Some(_))
+        || (largest >= .Day && opts.relative is .Some(_))
+
+    if !needs_relative && largest <= .Week && smallest <= .Week {
+        if (sp.has_calendar_units() || largest >= .Day) && opts.relative is .None {
+            // Allow invariant civil days/weeks if no years/months, matching practical civil rounding.
+            let dur: SignedDuration = sp.to_duration_invariant()?
+            let unit_ns: i64 = smallest.invariant_nanos()?
+            let step_dur: SignedDuration = SignedDuration.from_nanos(unit_ns).checked_mul_i64(inc)?
+            let rounded: SignedDuration = round_duration_by(opts.mode, dur, step_dur)?
+            return span_from_invariant_duration(largest, rounded)?
+        }
+        let dur: SignedDuration = sp.time_only_duration()?
+        let unit_ns: i64 = smallest.invariant_nanos()?
+        let step_dur: SignedDuration = SignedDuration.from_nanos(unit_ns).checked_mul_i64(inc)?
+        let rounded: SignedDuration = round_duration_by(opts.mode, dur, step_dur)?
+        return span_from_invariant_duration(largest, rounded)?
+    }
+
+    let .Some(rel) = opts.relative else {
+        fail .InvalidUnitConfig { kind: .CalendarUnitRequiresRelative }
+    }
+    let end_dt: DateTime = rel.checked_add_span(sp)?
+    if rel == end_dt {
+        return SPAN_ZERO
+    }
+
+    // If smallest <= Day, we can compute the calendar prefix, then round the remainder!
+    if smallest <= .Week && largest <= .Week {
+        let dur: SignedDuration = end_dt.to_epoch_duration().checked_sub(rel.to_epoch_duration())?
+        let unit_ns: i64 = smallest.invariant_nanos()?
+        let step_dur: SignedDuration = SignedDuration.from_nanos(unit_ns).checked_mul_i64(inc)?
+        let rounded: SignedDuration = round_duration_by(opts.mode, dur, step_dur)?
+        return span_from_invariant_duration(largest, rounded)?
+    }
+
+    // Calendar-aware rounding with relative DateTime (smallest in Nanosecond..=Year, largest in Month..=Year).
+    let bal: Span = rel.until(end_dt, largest)?
+    if smallest is .Nanosecond && inc == 1i64 {
+        return bal
+    }
+
+    let neg: bool = bal.is_negative()
+    let sign: i64 = if neg { -1i64 } else { 1i64 }
+
+    if smallest is .Year {
+        let total_y: i64 = bal.years.to_i64()
+        let q: i64 = total_y / inc
+        let lo_y: i64 = q * inc
+        let hi_y: i64 = lo_y + sign * inc
+        let lo_dt: DateTime = rel.checked_add_span(Span.new().try_years(lo_y.to_i16())?)?
+        let hi_dt: DateTime = rel.checked_add_span(Span.new().try_years(hi_y.to_i16())?)?
+        let rem_dur: SignedDuration = end_dt.to_epoch_duration().checked_sub(lo_dt.to_epoch_duration())?
+        let bucket_dur: SignedDuration = hi_dt.to_epoch_duration().checked_sub(lo_dt.to_epoch_duration())?
+        let odd: bool = (i64_unsigned_abs(q) & 1u64) == 1u64
+        let final_y: i64 = if calendar_round_should_expand(opts.mode, neg, odd, rem_dur, bucket_dur)? { hi_y } else { lo_y }
+        return Span.new().try_years(final_y.to_i16())?
+    }
+
+    if smallest is .Month {
+        let total_m: i64 = bal.years.to_i64() * 12i64 + bal.months.to_i64()
+        let q: i64 = total_m / inc
+        let lo_m: i64 = q * inc
+        let hi_m: i64 = lo_m + sign * inc
+        let lo_dt: DateTime = rel.checked_add_span(Span.new().try_months(lo_m.to_i32())?)?
+        let hi_dt: DateTime = rel.checked_add_span(Span.new().try_months(hi_m.to_i32())?)?
+        let rem_dur: SignedDuration = end_dt.to_epoch_duration().checked_sub(lo_dt.to_epoch_duration())?
+        let bucket_dur: SignedDuration = hi_dt.to_epoch_duration().checked_sub(lo_dt.to_epoch_duration())?
+        let odd: bool = (i64_unsigned_abs(q) & 1u64) == 1u64
+        let final_m: i64 = if calendar_round_should_expand(opts.mode, neg, odd, rem_dur, bucket_dur)? { hi_m } else { lo_m }
+        if largest is .Year {
+            let fy: i64 = final_m / 12i64
+            let fm: i64 = final_m % 12i64
+            return Span.new().try_years(fy.to_i16())?.try_months(fm.to_i32())?
+        }
+        return Span.new().try_months(final_m.to_i32())?
+    }
+
+    // Smallest <= Week, largest >= Month: keep (years, months) prefix, round remaining sub-month duration,
+    // and rebalance via `rel` if rounding overflows into the next month/year!
+    let ym_prefix: Span = Span.new().try_years(bal.years)?.try_months(bal.months)?
+    let ym_dt: DateTime = rel.checked_add_span(ym_prefix)?
+    let rem_dur: SignedDuration = end_dt.to_epoch_duration().checked_sub(ym_dt.to_epoch_duration())?
+    let unit_ns: i64 = smallest.invariant_nanos()?
+    let step_dur: SignedDuration = SignedDuration.from_nanos(unit_ns).checked_mul_i64(inc)?
+    let rounded_rem: SignedDuration = round_duration_by(opts.mode, rem_dur, step_dur)?
+    let final_dt: DateTime = ym_dt.checked_add_duration(rounded_rem)?
+    rel.until(final_dt, largest)?
+}

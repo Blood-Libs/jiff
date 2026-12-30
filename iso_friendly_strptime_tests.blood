@@ -1,0 +1,246 @@
+/// Unit & upstream tests for ISO 8601, RFC 9557 IXDTF, ISO 8601 Durations,
+/// Jiff Friendly Durations, POSIX/Jiff `strftime`/`strptime`, and RFC 2822 / RFC 9110.
+namespace jiff
+
+test "iso8601: Date, Time, DateTime, Offset, Timestamp, and ISOWeekDate parse & format" {
+    // Date formats: standard, basic, negative 6-digit, positive 6-digit.
+    assert Date.parse("2026-12-30")? == Date.new(2026i16, 12i8, 30i8)?
+    assert Date.parse("20261230")? == Date.new(2026i16, 12i8, 30i8)?
+    assert Date.parse("-000044-03-15")? == Date.new(-44i16, 3i8, 15i8)?
+    assert Date.parse("+002026-12-30")? == Date.new(2026i16, 12i8, 30i8)?
+    assert Date.new(-44i16, 3i8, 15i8)?.to_iso_string() == "-000044-03-15"
+    assert Date.new(2026i16, 12i8, 30i8)?.to_iso_string() == "2026-12-30"
+    assert (try Date.parse("-000000-01-01")).is_err()
+    assert (try Date.parse("2026-1230")).is_err()
+    assert (try Date.parse("2023-02-29")).is_err()
+
+    // Time formats: fractional, comma, HH:MM, basic HHMMSS, optional T prefix, leap second 60->59.
+    assert Time.parse("19:57:28.123")? == Time.new(19i8, 57i8, 28i8, 123_000_000i32)?
+    assert Time.parse("19:57:28,123456789")? == Time.new(19i8, 57i8, 28i8, 123_456_789i32)?
+    assert Time.parse("19:57")? == Time.new(19i8, 57i8, 0i8, 0i32)?
+    assert Time.parse("195728")? == Time.new(19i8, 57i8, 28i8, 0i32)?
+    assert Time.parse("T19:57:28")? == Time.new(19i8, 57i8, 28i8, 0i32)?
+    assert Time.parse("23:59:60")? == Time.new(23i8, 59i8, 59i8, 0i32)?
+    assert Time.new(19i8, 57i8, 28i8, 123_000_000i32)?.to_iso_string() == "19:57:28.123"
+    assert Time.new(19i8, 57i8, 28i8, 0i32)?.to_iso_string() == "19:57:28"
+    assert (try Time.parse("19:5728")).is_err()
+
+    // DateTime formats & Zulu rejection.
+    assert DateTime.parse("2026-12-30T19:57:28.123")? == DateTime.new(2026i16, 12i8, 30i8, 19i8, 57i8, 28i8, 123_000_000i32)?
+    assert DateTime.parse("2026-12-30 19:57")? == DateTime.new(2026i16, 12i8, 30i8, 19i8, 57i8, 0i8, 0i32)?
+    assert DateTime.parse("2026-12-30t19:57:28")? == DateTime.new(2026i16, 12i8, 30i8, 19i8, 57i8, 28i8, 0i32)?
+    assert (try DateTime.parse("2026-12-30T19:57:28Z")) is .Err(.Parse { kind: .CivilDateTimeZulu, .. })
+
+    // Timestamp formats: Z, +03:00, -05:30:15, space separator, leap second.
+    let ts1: Timestamp = Timestamp.parse("2026-12-30T19:57:28.123456789Z")?
+    assert ts1.to_iso_string() == "2026-12-30T19:57:28.123456789Z"
+    let ts2: Timestamp = Timestamp.parse("2026-12-30 22:57:28.123456789+03:00")?
+    assert ts2 == ts1
+    let ts3: Timestamp = Timestamp.parse("2026-12-30t14:27:13.123456789-05:30:15")?
+    assert ts3 == ts1
+    assert Timestamp.parse("2016-12-31 23:59:60Z")?.to_iso_string() == "2016-12-31T23:59:59Z"
+    assert ts1.to_iso_string_with_offset(Offset.from_hours(-3i8)?) == "2026-12-30T16:57:28.123456789-03:00"
+
+    // ISOWeekDate parsing (extended, lowercase w, basic, rejects mixed).
+    assert ISOWeekDate.parse("2026-W53-3")? == ISOWeekDate.new(2026i16, 53i8, .Wednesday)?
+    assert ISOWeekDate.parse("2026-w53-3")? == ISOWeekDate.new(2026i16, 53i8, .Wednesday)?
+    assert ISOWeekDate.parse("2026W533")? == ISOWeekDate.new(2026i16, 53i8, .Wednesday)?
+    assert ISOWeekDate.new(2026i16, 53i8, .Wednesday)?.to_iso_string() == "2026-W53-3"
+    assert (try ISOWeekDate.parse("2024W24-1")).is_err()
+    assert (try ISOWeekDate.parse("2024-W241")).is_err()
+}
+
+test "rfc9557: IXDTF annotations, [America/Sao_Paulo], [u-ca=iso8601], and critical flag [!foo=bar]" {
+    let input: str = "2026-12-30T16:57:28-03:00[America/Sao_Paulo][u-ca=iso8601]"
+    let parsed: ParsedIxdtf = parse_ixdtf(input)?
+    assert parsed.datetime == DateTime.new(2026i16, 12i8, 30i8, 16i8, 57i8, 28i8, 0i32)?
+    assert parsed.offset == .Some(Offset.from_hours(-3i8)?)
+    assert !parsed.is_zulu
+    assert parsed.tz_annotation == .Some(.Iana { name: "America/Sao_Paulo", critical: false })
+    assert parsed.calendar == .Some("iso8601")
+    assert !parsed.critical_unknown
+    assert parsed.to_iso_string() == input
+    assert parsed.to_timestamp()?.to_iso_string() == "2026-12-30T19:57:28Z"
+
+    // Critical TZ annotation + critical supported calendar `[!u-ca=iso8601]`.
+    let p_crit_ok: ParsedIxdtf = parse_ixdtf_strict("2026-12-30T16:57:28-03:00[!America/Sao_Paulo][!u-ca=iso8601]")?
+    assert p_crit_ok.tz_annotation == .Some(.Iana { name: "America/Sao_Paulo", critical: true })
+    assert p_crit_ok.calendar == .Some("iso8601")
+    assert !p_crit_ok.critical_unknown
+
+    // Non-critical unknown annotation is ignored cleanly per RFC 9557.
+    let p_ign: ParsedIxdtf = parse_ixdtf_strict("2026-12-30T16:57:28-03:00[America/Sao_Paulo][foo=bar-baz]")?
+    assert !p_ign.critical_unknown
+    assert Timestamp.parse("2026-12-30T16:57:28-03:00[America/Sao_Paulo][foo=bar-baz]")?.to_iso_string()
+        == "2026-12-30T19:57:28Z"
+
+    // Critical unknown annotation `[!foo=bar]` sets `critical_unknown: true`, and fails strict & Timestamp.parse!
+    let p_bad_crit: ParsedIxdtf = parse_ixdtf("2026-12-30T16:57:28-03:00[America/Sao_Paulo][!foo=bar]")?
+    assert p_bad_crit.critical_unknown
+    assert (try parse_ixdtf_strict("2026-12-30T16:57:28-03:00[America/Sao_Paulo][!foo=bar]"))
+        is .Err(.Parse { kind: .UnsupportedCriticalAnnotation, .. })
+    assert (try Timestamp.parse("2026-12-30T16:57:28-03:00[America/Sao_Paulo][!foo=bar]"))
+        is .Err(.Parse { kind: .UnsupportedCriticalAnnotation, .. })
+
+    // Numeric offset TZ annotation `[!-03:00]`.
+    let p_off_tz: ParsedIxdtf = parse_ixdtf_strict("2026-12-30T16:57:28-03:00[!-03:00]")?
+    assert p_off_tz.tz_annotation == .Some(.Offset { offset: Offset.from_hours(-3i8)?, critical: true })
+
+    // Malformed RFC 9557 annotations rejected.
+    assert (try parse_ixdtf("2026-12-30T16:57:28Z[../etc]")).is_err()
+    assert (try parse_ixdtf("2026-12-30T16:57:28Z[UPPER=val]")).is_err()
+    assert (try parse_ixdtf("2026-12-30T16:57:28Z[America/Sao_Paulo")).is_err()
+}
+
+test "iso8601: ISO 8601 Durations for Span and SignedDuration" {
+    let full: Span = Span.parse_iso("P1Y2M3W4DT5H6M7.123456789S")?
+    assert full == Span.new().years(1i16).months(2i32).weeks(3i32).days(4i32)
+        .hours(5i32).minutes(6i64).seconds(7i64).milliseconds(123i64).microseconds(456i64).nanoseconds(789i64)
+    assert full.to_iso_string() == "P1Y2M3W4DT5H6M7.123456789S"
+
+    assert Span.parse_iso("-PT30M")? == Span.new().minutes(-30i64)
+    assert Span.new().minutes(-30i64).to_iso_string() == "-PT30M"
+    assert Span.parse_iso("PT0S")? == SPAN_ZERO
+    assert SPAN_ZERO.to_iso_string() == "PT0S"
+    assert Span.parse_iso("PT1.5H")? == Span.new().hours(1i32).minutes(30i64)
+    assert Span.parse_iso("PT1.5M")? == Span.new().minutes(1i64).seconds(30i64)
+    assert Span.parse_iso("PT0.0021S")? == Span.new().milliseconds(2i64).microseconds(100i64)
+    assert Span.parse_iso("P1y1m1dT1h1m1,1s")?
+        == Span.new().years(1i16).months(1i32).days(1i32).hours(1i32).minutes(1i64).seconds(1i64).milliseconds(100i64)
+
+    // SignedDuration ISO 8601.
+    assert SignedDuration.parse_iso("PT2H30M0.123456789S")? == SignedDuration.new(9_000i64, 123_456_789i32)?
+    assert SignedDuration.new(9_000i64, 123_456_789i32)?.to_iso_string() == "PT2H30M0.123456789S"
+    assert SignedDuration.parse_iso("-PT1.5H")? == SignedDuration.from_secs(-5_400i64)
+    assert (try SignedDuration.parse_iso("P1D")).is_err()
+
+    // Invalid ISO 8601 durations.
+    assert (try Span.parse_iso("P")).is_err()
+    assert (try Span.parse_iso("PT")).is_err()
+    assert (try Span.parse_iso("P1.5D")).is_err()
+    assert (try Span.parse_iso("P1D2Y")).is_err()
+    assert (try Span.parse_iso("P1D2D")).is_err()
+}
+
+test "friendly: Jiff friendly duration parse & format (Compact, Short, Verbose, ago, HMS, humantime)" {
+    let all_units: Span = Span.parse_friendly("1y 2mo 3w 4d 5h 6m 7s 8ms 9us 10ns")?
+    let expected: Span = Span.new().years(1i16).months(2i32).weeks(3i32).days(4i32)
+        .hours(5i32).minutes(6i64).seconds(7i64).milliseconds(8i64).microseconds(9i64).nanoseconds(10i64)
+    assert all_units == expected
+    assert Span.parse_friendly("1y 2mo 3w 4d 5h 6m 7s 8ms 9µs 10ns")? == expected
+
+    // Ago & commas & verbose words.
+    assert Span.parse_friendly("2 hours, 30 minutes, 15 seconds ago")?
+        == Span.new().hours(-2i32).minutes(-30i64).seconds(-15i64)
+    assert Span.parse_friendly("1 year 2 months")? == Span.new().years(1i16).months(2i32)
+    assert Span.parse_friendly("1y2mo3d")? == Span.new().years(1i16).months(2i32).days(3i32)
+    assert Span.parse_friendly("3 mins 34,123s")? == Span.new().minutes(3i64).seconds(34i64).milliseconds(123i64)
+
+    // HMS clock format (standalone, negative, ago, and with calendar prefix).
+    assert Span.parse_friendly("01:02:03.456")?
+        == Span.new().hours(1i32).minutes(2i64).seconds(3i64).milliseconds(456i64)
+    assert Span.parse_friendly("1 year, 1 month, 1 day, 01:01:01.1")?
+        == Span.new().years(1i16).months(1i32).days(1i32).hours(1i32).minutes(1i64).seconds(1i64).milliseconds(100i64)
+    assert Span.parse_friendly("1 year, 3 months, 15:00:01.3 ago")?
+        == Span.new().years(-1i16).months(-3i32).hours(-15i32).seconds(-1i64).milliseconds(-300i64)
+    assert SignedDuration.parse_friendly("01:02:03.456")? == SignedDuration.new(3_723i64, 456_000_000i32)?
+    assert SignedDuration.parse_friendly("2h 30m 0,123456789s")? == SignedDuration.new(9_000i64, 123_456_789i32)?
+
+    // humantime interoperability vector from upstream Jiff!
+    assert Span.parse_friendly("2years 1month 15days 5h 59m 1s 123ms 456us 789ns")?
+        == Span.new().years(2i16).months(1i32).days(15i32).hours(5i32).minutes(59i64).seconds(1i64)
+            .milliseconds(123i64).microseconds(456i64).nanoseconds(789i64)
+
+    // Combined auto-detecting `Span.parse` & `SignedDuration.parse`.
+    assert Span.parse("P2M10DT2H30M")? == Span.parse("2mo 10d 2h 30m")?
+    assert SignedDuration.parse("PT2H30M")? == SignedDuration.parse("2 hours, 30 minutes")?
+
+    // Formatting styles: Compact, Short, Verbose, HumanTime, HMS, Direction.
+    let s12: Span = Span.new().years(1i16).months(2i32)
+    assert s12.to_friendly_string() == "1y 2mo"
+    assert s12.to_friendly_with(FriendlyPrinterOptions.new().designator(.Short)) == "1yr 2mos"
+    assert s12.to_friendly_with(FriendlyPrinterOptions.new().designator(.Verbose)) == "1year 2months"
+    assert s12.to_friendly_with(FriendlyPrinterOptions.new().designator(.Verbose).spacing(.BetweenUnitsAndDesignators))
+        == "1 year 2 months"
+    assert s12.to_friendly_with(FriendlyPrinterOptions.new().designator(.HumanTime)) == "1y 2months"
+    assert expected.to_friendly_with(FriendlyPrinterOptions.new().ascii_micros(true))
+        == "1y 2mo 3w 4d 5h 6m 7s 8ms 9us 10ns"
+    assert Span.new().hours(-2i32).minutes(-30i64).seconds(-15i64)
+        .to_friendly_with(FriendlyPrinterOptions.new().designator(.Verbose).spacing(.BetweenUnitsAndDesignators).comma_after_designator(true))
+        == "2 hours, 30 minutes, 15 seconds ago"
+    assert SignedDuration.new(3_723i64, 456_000_000i32)?.to_friendly_with(FriendlyPrinterOptions.new().hours_minutes_seconds(true))
+        == "01:02:03.456"
+    assert SignedDuration.from_secs(-1i64).to_friendly_string() == "1s ago"
+    assert SignedDuration.from_secs(-1i64).to_friendly_with(FriendlyPrinterOptions.new().direction(.Sign)) == "-1s"
+
+    // Error cases: conflicting sign, out of order, duplicate, fractional calendar, calendar in SignedDuration.
+    assert (try Span.parse_friendly("-5s ago")) is .Err(.Parse { kind: .ConflictingSign, .. })
+    assert (try Span.parse_friendly("5s 2m")) is .Err(.Parse { kind: .OutOfOrderUnit, .. })
+    assert (try Span.parse_friendly("5s 2s")) is .Err(.Parse { kind: .DuplicateUnit, .. })
+    assert (try Span.parse_friendly("1.5d")) is .Err(.Parse { kind: .FractionOnCalendarUnit, .. })
+    assert (try SignedDuration.parse_friendly("1d")).is_err()
+}
+
+test "strptime & strftime: all specifiers, flags, precision, ISO weeks, and weekday validation" {
+    let dt: DateTime = DateTime.new(2026i16, 12i8, 30i8, 19i8, 57i8, 28i8, 123_456_789i32)?
+    let off: Offset = Offset.from_hours(-3i8)?
+    let ts: Timestamp = Timestamp.from_datetime(dt, off)?
+
+    assert dt.strftime("%Y-%m-%d %H:%M:%S")? == "2026-12-30 19:57:28"
+    assert dt.strftime("%F %T")? == "2026-12-30 19:57:28"
+    assert dt.strftime("%R %I:%M %p %P")? == "19:57 07:57 PM pm"
+    assert dt.strftime("%C %y %a %A %b %B")? == "20 26 Wed Wednesday Dec December"
+    assert dt.strftime("%j %u %w %G-W%V-%u")? == "364 3 3 2026-W53-3"
+    assert dt.strftime("%f | %.f | %3f | %6f | %9f")?
+        == "123456789 | .123456789 | 123 | 123456 | 123456789"
+    assert DateTime.new(2026i16, 1i8, 5i8, 5i8, 30i8, 0i8, 0i32)?.strftime("%e | %-I:%M%P | %.f | %%")?
+        == " 5 | 5:30am |  | %"
+    assert ts.strftime_with_offset(off, "%F %T %z %:z")? == "2026-12-30 19:57:28 -0300 -03:00"
+    let ts_str: str = ts.strftime("%s%.f")?
+    assert Timestamp.strptime("%s%.f", ts_str)? == ts
+
+    // Upstream Jiff strptime examples.
+    assert Date.strptime("%Y-%m-%d is a %A", "2024-07-15 is a Monday")? == Date.new(2024i16, 7i8, 15i8)?
+    assert (try Date.strptime("%Y-%m-%d is a %A", "2024-07-15 is a Tuesday"))
+        is .Err(.Parse { kind: .WeekdayMismatch, .. })
+    assert Date.strptime("%Y%m%d", "20240715")? == Date.new(2024i16, 7i8, 15i8)?
+    assert DateTime.strptime("%A, %B %d, %Y at %-I:%M%P", "Monday, July 15, 2024 at 5:30pm")?
+        == DateTime.new(2024i16, 7i8, 15i8, 17i8, 30i8, 0i8, 0i32)?
+    assert Date.strptime("%G-W%V-%u", "2026-W53-3")? == Date.new(2026i16, 12i8, 30i8)?
+    assert Date.strptime("%Y-%j", "2024-060")? == Date.new(2024i16, 2i8, 29i8)?
+    assert Date.strptime("%C%y-%m-%d", "1999-12-31")? == Date.new(1999i16, 12i8, 31i8)?
+    assert Date.strptime("%y-%m-%d", "99-12-31")? == Date.new(1999i16, 12i8, 31i8)?
+    assert Date.strptime("%y-%m-%d", "26-12-30")? == Date.new(2026i16, 12i8, 30i8)?
+    assert Time.strptime("%H:%M:%S.%3f", "08:09:10.456")? == Time.new(8i8, 9i8, 10i8, 456_000_000i32)?
+    // UTF-8 literal preservation in strftime & strptime.
+    assert dt.strftime("São Paulo — %Y/%m/%d às %H:%M")? == "São Paulo — 2026/12/30 às 19:57"
+    assert DateTime.strptime("São Paulo — %Y/%m/%d às %H:%M", "São Paulo — 2026/12/30 às 19:57")?
+        == DateTime.new(2026i16, 12i8, 30i8, 19i8, 57i8, 0i8, 0i32)?
+}
+
+test "rfc2822 & rfc9110: parsing, formatting, obsolete zones, 2-digit years, and nested comments" {
+    let ts: Timestamp = Timestamp.parse("2026-12-30T19:57:28Z")?
+    assert format_rfc2822_utc(ts)? == "Wed, 30 Dec 2026 19:57:28 +0000"
+    assert format_rfc9110(ts)? == "Wed, 30 Dec 2026 19:57:28 GMT"
+
+    let parsed: ParsedRfc2822 = parse_rfc2822("Wed, 30 Dec 2026 19:57:28 +0000")?
+    assert parsed.timestamp == ts
+    assert parsed.offset == OFFSET_UTC
+    assert parsed.datetime == DateTime.new(2026i16, 12i8, 30i8, 19i8, 57i8, 28i8, 0i32)?
+
+    // Upstream Jiff RFC 2822 vectors.
+    let p_hobart: ParsedRfc2822 = parse_rfc2822("Sat, 15 Jun 2024 07:00:00 +1000")?
+    assert format_rfc2822(p_hobart.timestamp, p_hobart.offset)? == "Sat, 15 Jun 2024 07:00:00 +1000"
+    let p_nyc: ParsedRfc2822 = parse_rfc2822("Sat, 13 Jul 2024 15:09:59 -0400 (EDT (daylight))")?
+    assert p_nyc.offset == Offset.from_hours(-4i8)?
+
+    // Obsolete zones (EST, GMT) & 2-digit years & omitted weekday.
+    let p_est: ParsedRfc2822 = parse_rfc2822("15 Jun 24 07:00 EST")?
+    assert p_est.datetime == DateTime.new(2024i16, 6i8, 15i8, 7i8, 0i8, 0i8, 0i32)?
+    assert p_est.offset == Offset.from_hours(-5i8)?
+
+    // Wrong weekday rejected strictly, accepted in relaxed mode.
+    assert (try parse_rfc2822("Thu, 30 Dec 2026 19:57:28 +0000"))
+        is .Err(.Parse { kind: .WeekdayMismatch, .. })
+    assert parse_rfc2822_relaxed_bytes("Thu, 30 Dec 2026 19:57:28 +0000")?.timestamp == ts
+}

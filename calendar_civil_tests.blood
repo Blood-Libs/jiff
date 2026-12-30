@@ -1,0 +1,229 @@
+/// Unit & upstream regression tests for Proleptic Gregorian calendar math, `Weekday`,
+/// `ISOWeekDate`, `Date`, `Time`, `DateTime`, `Offset`, `SignedDuration`, and `Timestamp`.
+namespace jiff
+
+test "calendar: leap years across full -9999..=9999 range match Gregorian rule" {
+    // Spot checks matching BurntSushi/jiff LEAPS and NOT_LEAPS vectors.
+    assert is_leap_year(-400i16)
+    assert is_leap_year(-104i16)
+    assert is_leap_year(-4i16)
+    assert is_leap_year(0i16)
+    assert is_leap_year(1904i16)
+    assert is_leap_year(2000i16)
+    assert is_leap_year(2004i16)
+    assert is_leap_year(2024i16)
+    assert !is_leap_year(-401i16)
+    assert !is_leap_year(-100i16)
+    assert !is_leap_year(-1i16)
+    assert !is_leap_year(1900i16)
+    assert !is_leap_year(1999i16)
+    assert !is_leap_year(2001i16)
+    assert !is_leap_year(2100i16)
+    assert !is_leap_year(9999i16)
+    assert !is_leap_year(-9999i16)
+
+    // Exhaustive check across the entire Temporal/Jiff year range (-9999..=9999).
+    let y: i32 = -9999i32
+    while y <= 9999i32 {
+        let expected: bool = (y % 4i32 == 0i32) && (y % 100i32 != 0i32 || y % 400i32 == 0i32)
+        assert is_leap_year(y.to_i16()) == expected
+        y += 1i32
+    }
+}
+
+test "calendar: days_in_month, days_in_year, day_of_year, and no-leap ordinals" {
+    assert days_in_month(2001i16, 1i8) == 31i8
+    assert days_in_month(2001i16, 2i8) == 28i8
+    assert days_in_month(2024i16, 2i8) == 29i8
+    assert days_in_month(1900i16, 2i8) == 28i8
+    assert days_in_month(2000i16, 2i8) == 29i8
+    assert days_in_month(2001i16, 4i8) == 30i8
+    assert days_in_month(2001i16, 7i8) == 31i8
+    assert days_in_month(2001i16, 8i8) == 31i8
+    assert days_in_month(2001i16, 12i8) == 31i8
+    assert days_in_year(2024i16) == 366i16
+    assert days_in_year(2025i16) == 365i16
+
+    let leap_feb29: Date = Date.new(2024i16, 2i8, 29i8)?
+    assert leap_feb29.day_of_year() == 60i16
+    assert leap_feb29.day_of_year_no_leap() is .None
+    let leap_mar1: Date = Date.new(2024i16, 3i8, 1i8)?
+    assert leap_mar1.day_of_year() == 61i16
+    assert leap_mar1.day_of_year_no_leap() == .Some(60i16)
+    assert Date.from_day_of_year(2024i16, 366i16)? == Date.new(2024i16, 12i8, 31i8)?
+    let r_invalid: Result<Date, Error> = try Date.from_day_of_year(2023i16, 366i16)
+    assert r_invalid.is_err()
+    assert Date.from_day_of_year_no_leap(2024i16, 60i16)? == leap_mar1
+}
+
+test "calendar: Neri-Schneider epoch days boundary values and weekday checks" {
+    assert date_to_epoch_days(1970i16, 1i8, 1i8) == 0i32
+    assert date_to_epoch_days(1969i16, 12i8, 31i8) == -1i32
+    assert date_to_epoch_days(-9999i16, 1i8, 1i8) == EPOCH_DAY_MIN
+    assert date_to_epoch_days(9999i16, 12i8, 31i8) == EPOCH_DAY_MAX
+    assert EPOCH_DAY_MAX - EPOCH_DAY_MIN == 7_304_483i32
+
+    assert epoch_days_to_date(0i32)? == Date.new(1970i16, 1i8, 1i8)?
+    assert epoch_days_to_date(EPOCH_DAY_MIN)? == DATE_MIN
+    assert epoch_days_to_date(EPOCH_DAY_MAX)? == DATE_MAX
+    let r_lo: Result<Date, Error> = try epoch_days_to_date(EPOCH_DAY_MIN - 1i32)
+    let r_hi: Result<Date, Error> = try epoch_days_to_date(EPOCH_DAY_MAX + 1i32)
+    assert r_lo.is_err()
+    assert r_hi.is_err()
+
+    assert Date.new(1970i16, 1i8, 1i8)?.weekday() is .Thursday
+    assert DATE_MIN.weekday() is .Monday
+    assert DATE_MAX.weekday() is .Friday
+    assert Date.new(2026i16, 12i8, 30i8)?.weekday() is .Wednesday
+
+    // Weekday arithmetic & offsets.
+    assert Weekday.Monday.to_monday_one_offset() == 1i8
+    assert Weekday.Sunday.to_monday_one_offset() == 7i8
+    assert Weekday.Sunday.to_sunday_zero_offset() == 0i8
+    assert Weekday.Saturday.to_sunday_one_offset() == 7i8
+    assert Weekday.Sunday.next() is .Monday
+    assert Weekday.Monday.previous() is .Sunday
+    assert Weekday.Thursday.since(.Monday) == 3i8
+    assert Weekday.Monday.until(.Thursday) == 3i8
+    assert Weekday.Monday.wrapping_add(10i64) is .Thursday
+    assert Weekday.Monday.wrapping_sub(1i64) is .Sunday
+}
+
+test "calendar: ISOWeekDate boundaries (2020-W53, 2026-W53, MIN/MAX, 20th century long+leap)" {
+    // 1995-01-01 => 1994-W52-7
+    assert Date.new(1995i16, 1i8, 1i8)?.iso_week_date() == ISOWeekDate.new(1994i16, 52i8, .Sunday)?
+    // 2019-12-30 => 2020-W01-1
+    assert Date.new(2019i16, 12i8, 30i8)?.iso_week_date() == ISOWeekDate.new(2020i16, 1i8, .Monday)?
+    // 2020 is a 53-week long year: 2020-12-31 => 2020-W53-4, 2021-01-03 => 2020-W53-7
+    assert weeks_in_year(2020i16) == 53i8
+    assert Date.new(2020i16, 12i8, 31i8)?.iso_week_date() == ISOWeekDate.new(2020i16, 53i8, .Thursday)?
+    assert Date.new(2021i16, 1i8, 3i8)?.iso_week_date() == ISOWeekDate.new(2020i16, 53i8, .Sunday)?
+    assert Date.new(2021i16, 1i8, 4i8)?.iso_week_date() == ISOWeekDate.new(2021i16, 1i8, .Monday)?
+    // 2026 is a 53-week long year: 2026-12-30 => 2026-W53-3, 2027-01-03 => 2026-W53-7
+    assert weeks_in_year(2026i16) == 53i8
+    let d2026: ISOWeekDate = Date.new(2026i16, 12i8, 30i8)?.iso_week_date()
+    assert d2026 == ISOWeekDate.new(2026i16, 53i8, .Wednesday)?
+    assert d2026.to_date() == Date.new(2026i16, 12i8, 30i8)?
+    assert ISOWeekDate.new(2026i16, 53i8, .Sunday)?.to_date() == Date.new(2027i16, 1i8, 3i8)?
+    assert ISOWeekDate.new(2026i16, 53i8, .Sunday)?.tomorrow()? == ISOWeekDate.new(2027i16, 1i8, .Monday)?
+    assert ISOWeekDate.new(2027i16, 1i8, .Monday)?.yesterday()? == ISOWeekDate.new(2026i16, 53i8, .Sunday)?
+
+    // Extremes matching Jiff doc tests.
+    assert ISO_WEEK_DATE_ZERO.to_date() == Date.new(0i16, 1i8, 3i8)?
+    assert ISO_WEEK_DATE_MIN.to_date() == DATE_MIN
+    assert ISO_WEEK_DATE_MAX.to_date() == DATE_MAX
+    assert (try ISOWeekDate.new(1949i16, 53i8, .Monday)).is_err()
+    assert (try ISOWeekDate.new(9999i16, 52i8, .Saturday)).is_err()
+    assert (try ISOWeekDate.new(9999i16, 53i8, .Monday)).is_err()
+    assert (try ISO_WEEK_DATE_MAX.tomorrow()).is_err()
+    assert (try ISO_WEEK_DATE_MIN.yesterday()).is_err()
+
+    // Upstream Jiff doc test vector: years in 1900..=1999 where Jan 1 is in a leap year AND its ISO week year is long.
+    let overlapping: Vec<i16> = []
+    let true_leap_and_long: Vec<i16> = []
+    let y: i16 = 1900i16
+    while y <= 1999i16 {
+        let d_jan1: Date = Date.new(y, 1i8, 1i8)?
+        if d_jan1.in_leap_year() && d_jan1.iso_week_date().in_long_year() {
+            overlapping.push(y)
+        }
+        if is_leap_year(y) && is_long_iso_week_year(y) {
+            true_leap_and_long.push(y)
+        }
+        y += 1i16
+    }
+    assert overlapping == [
+        1904i16, 1908i16, 1920i16, 1932i16, 1936i16, 1948i16,
+        1960i16, 1964i16, 1976i16, 1988i16, 1992i16,
+    ]
+    assert true_leap_and_long == [
+        1908i16, 1920i16, 1936i16, 1948i16, 1964i16, 1976i16, 1992i16,
+    ]
+
+    // Exhaustive verification of `is_long_iso_week_year` across `-9999..=9999` via Wikipedia's p(y) formula.
+    let yy: i32 = -9999i32
+    while yy <= 9999i32 {
+        let p_y: i32 = rem_euclid_i32(yy + div_euclid_i32(yy, 4i32) - div_euclid_i32(yy, 100i32) + div_euclid_i32(yy, 400i32), 7i32)
+        let ym1: i32 = yy - 1i32
+        let p_ym1: i32 = rem_euclid_i32(ym1 + div_euclid_i32(ym1, 4i32) - div_euclid_i32(ym1, 100i32) + div_euclid_i32(ym1, 400i32), 7i32)
+        assert is_long_iso_week_year(yy.to_i16()) == (p_y == 4i32 || p_ym1 == 3i32)
+        yy += 1i32
+    }
+}
+
+test "civil: Date helpers (tomorrow, yesterday, nth_weekday_of_month, nth_weekday)" {
+    assert Date.new(2024i16, 2i8, 28i8)?.tomorrow()? == Date.new(2024i16, 2i8, 29i8)?
+    assert Date.new(2024i16, 2i8, 29i8)?.tomorrow()? == Date.new(2024i16, 3i8, 1i8)?
+    assert Date.new(2023i16, 2i8, 28i8)?.tomorrow()? == Date.new(2023i16, 3i8, 1i8)?
+    assert Date.new(2024i16, 3i8, 1i8)?.yesterday()? == Date.new(2024i16, 2i8, 29i8)?
+    assert Date.new(2024i16, 1i8, 1i8)?.yesterday()? == Date.new(2023i16, 12i8, 31i8)?
+    assert (try DATE_MAX.tomorrow()).is_err()
+    assert (try DATE_MIN.yesterday()).is_err()
+
+    // Upstream Jiff regressions.
+    let d1998: Date = Date.new(1998i16, 1i8, 1i8)?
+    assert d1998.nth_weekday_of_month(5i8, .Saturday)? == Date.new(1998i16, 1i8, 31i8)?
+    assert d1998.nth_weekday_of_month(-1i8, .Saturday)? == Date.new(1998i16, 1i8, 31i8)?
+    assert (try d1998.nth_weekday_of_month(0i8, .Saturday)).is_err()
+
+    let weeks: i32 = 1_043_497i32
+    assert DATE_MIN.nth_weekday(weeks, .Monday)? == Date.new(9999i16, 12i8, 27i8)?
+    assert (try DATE_MIN.nth_weekday(weeks + 1i32, .Monday)).is_err()
+    assert DATE_MAX.nth_weekday(-weeks, .Friday)? == Date.new(-9999i16, 1i8, 5i8)?
+}
+
+test "timestamp & offset: exact nanosecond conversions, pre-1970 negative nanos, and MIN/MAX invariants" {
+    // Unix epoch
+    let epoch: Timestamp = Timestamp.unix_epoch()
+    assert epoch.as_second() == 0i64
+    assert epoch.as_millisecond() == 0i64
+    assert epoch.to_datetime(OFFSET_UTC) == DateTime.new(1970i16, 1i8, 1i8, 0i8, 0i8, 0i8, 0i32)?
+
+    // 1 nanosecond before Unix epoch: secs = 0, nanos = -1 => 1969-12-31T23:59:59.999999999Z
+    let pre1ns: Timestamp = Timestamp.new(0i64, -1i32)?
+    assert pre1ns.secs == 0i64 && pre1ns.nanos == -1i32
+    let pre_dt: DateTime = pre1ns.to_datetime(OFFSET_UTC)
+    assert pre_dt == DateTime.new(1969i16, 12i8, 31i8, 23i8, 59i8, 59i8, 999_999_999i32)?
+    assert Timestamp.from_datetime(pre_dt, OFFSET_UTC)? == pre1ns
+    assert pre1ns < epoch
+
+    // Opposite-sign normalization: (-1, +500_000_000) == (0, -500_000_000)
+    let half_before: Timestamp = Timestamp.new(-1i64, 500_000_000i32)?
+    assert half_before.secs == 0i64 && half_before.nanos == -500_000_000i32
+    assert half_before.to_datetime(OFFSET_UTC) == DateTime.new(1969i16, 12i8, 31i8, 23i8, 59i8, 59i8, 500_000_000i32)?
+
+    // Extremes: MIN + Offset.MIN == DateTime.MIN, MAX + Offset.MAX == DateTime.MAX!
+    assert TIMESTAMP_MIN.to_datetime(OFFSET_MIN) == DATETIME_MIN
+    assert TIMESTAMP_MAX.to_datetime(OFFSET_MAX) == DATETIME_MAX
+    assert Timestamp.from_datetime(DATETIME_MIN, OFFSET_MIN)? == TIMESTAMP_MIN
+    assert Timestamp.from_datetime(DATETIME_MAX, OFFSET_MAX)? == TIMESTAMP_MAX
+
+    // Offset Sao Paulo (-03:00)
+    let sp_off: Offset = Offset.from_hours(-3i8)?
+    assert sp_off.seconds == -10_800i32
+    let ts: Timestamp = Timestamp.from_datetime(DateTime.new(2026i16, 12i8, 30i8, 16i8, 57i8, 28i8, 123_456_789i32)?, sp_off)?
+    assert ts.to_datetime(OFFSET_UTC) == DateTime.new(2026i16, 12i8, 30i8, 19i8, 57i8, 28i8, 123_456_789i32)?
+    assert ts.as_millisecond() == ts.as_second() * 1_000i64 + 123i64
+    assert Timestamp.from_millisecond(ts.as_millisecond())?.as_millisecond() == ts.as_millisecond()
+    assert Timestamp.from_microsecond(ts.as_microsecond())?.as_microsecond() == ts.as_microsecond()
+    assert Timestamp.from_nanosecond(ts.as_nanosecond()?)? == ts
+}
+
+test "signed_duration: checked arithmetic, abs, neg, mul, div, and overflow safety" {
+    let a: SignedDuration = SignedDuration.new(10i64, 750_000_000i32)?
+    let b: SignedDuration = SignedDuration.new(2i64, 500_000_000i32)?
+    assert a.checked_add(b)? == SignedDuration.new(13i64, 250_000_000i32)?
+    assert b.checked_sub(a)? == SignedDuration.new(-8i64, -250_000_000i32)?
+    assert b.checked_sub(a)?.abs()? == SignedDuration.new(8i64, 250_000_000i32)?
+    assert a.checked_mul(4i32)? == SignedDuration.new(43i64, 0i32)?
+    assert a.checked_mul(-2i32)? == SignedDuration.new(-21i64, -500_000_000i32)?
+    assert SignedDuration.new(1i64, 0i32)?.checked_div(4i32)? == SignedDuration.new(0i64, 250_000_000i32)?
+    assert SignedDuration.new(-1i64, 0i32)?.checked_div(4i32)? == SignedDuration.new(0i64, -250_000_000i32)?
+
+    // Edge errors: div by 0, MIN neg/abs overflow, MAX + 1ns overflow.
+    assert (try a.checked_div(0i32)) is .Err(.DivisionByZero)
+    assert (try SIGNED_DURATION_MIN.checked_neg()) is .Err(.Overflow)
+    assert (try SIGNED_DURATION_MIN.abs()) is .Err(.Overflow)
+    assert (try SIGNED_DURATION_MAX.checked_add(SignedDuration.from_nanos(1i64))) is .Err(.Overflow)
+    assert (try SIGNED_DURATION_MIN.checked_sub(SignedDuration.from_nanos(1i64))) is .Err(.Overflow)
+}

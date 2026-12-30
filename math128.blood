@@ -1,0 +1,251 @@
+/// Internal zero-allocation 128-bit signed/unsigned integer arithmetic for exact
+/// nanosecond timestamp, duration, and 9-mode Temporal rounding calculations.
+namespace jiff
+
+/// Unsigned 128-bit integer represented as `(hi, lo)` words.
+@derive(Copy, Eq, Ord, Hash)
+priv struct U128 {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// Signed 128-bit integer stored in sign-magnitude form `(neg, mag)` with normalized zero (`neg = false` when `mag == 0`).
+@derive(Copy, Eq, Hash)
+priv struct I128 {
+    pub neg: bool,
+    pub mag: U128,
+}
+
+@inline
+priv fn u128_zero() -> U128 {
+    U128 { hi: 0u64, lo: 0u64 }
+}
+
+@inline
+priv fn u128_from_u64(v: u64) -> U128 {
+    U128 { hi: 0u64, lo: v }
+}
+
+@inline
+priv fn u128_is_zero(a: U128) -> bool {
+    a.hi == 0u64 && a.lo == 0u64
+}
+
+/// Unsigned 128-bit checked addition.
+@inline
+priv fn u128_checked_add(a: U128, b: U128) -> U128 fails { Error } {
+    let (lo, c1) = a.lo.carrying_add(b.lo, false)
+    let (hi, c2) = a.hi.carrying_add(b.hi, c1)
+    if c2 {
+        fail .Overflow
+    }
+    U128 { hi, lo }
+}
+
+/// Unsigned 128-bit subtraction assuming `a >= b`.
+@inline
+priv fn u128_sub_unchecked(a: U128, b: U128) -> U128 {
+    let (lo, b1) = a.lo.borrowing_sub(b.lo, false)
+    let (hi, _) = a.hi.borrowing_sub(b.hi, b1)
+    U128 { hi, lo }
+}
+
+/// Exact 64x64 -> 128-bit unsigned multiplication using 32-bit half-word schoolbook products.
+@inline
+priv fn u64_mul_wide(a: u64, b: u64) -> U128 {
+    let a_lo: u64 = a & 0xffff_ffffu64
+    let a_hi: u64 = a >> 32u64
+    let b_lo: u64 = b & 0xffff_ffffu64
+    let b_hi: u64 = b >> 32u64
+
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = a_lo * b_hi
+    let p2: u64 = a_hi * b_lo
+    let p3: u64 = a_hi * b_hi
+
+    let mid1: u64 = (p0 >> 32u64) + (p1 & 0xffff_ffffu64) + (p2 & 0xffff_ffffu64)
+    let lo: u64 = (p0 & 0xffff_ffffu64) | ((mid1 & 0xffff_ffffu64) << 32u64)
+    let hi: u64 = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid1 >> 32u64)
+    U128 { hi, lo }
+}
+
+/// Checked `U128 * u64`.
+@inline
+priv fn u128_checked_mul_u64(a: U128, b: u64) -> U128 fails { Error } {
+    if b == 0u64 || u128_is_zero(a) {
+        return u128_zero()
+    }
+    let lo_prod: U128 = u64_mul_wide(a.lo, b)
+    let hi_prod: U128 = u64_mul_wide(a.hi, b)
+    if hi_prod.hi != 0u64 {
+        fail .Overflow
+    }
+    let (hi, c) = lo_prod.hi.carrying_add(hi_prod.lo, false)
+    if c {
+        fail .Overflow
+    }
+    U128 { hi, lo: lo_prod.lo }
+}
+
+/// Shift `U128` left by 1 bit; returns `(shifted, carry_out)`.
+@inline
+priv fn u128_shl1(a: U128) -> (U128, bool) {
+    let carry_out: bool = (a.hi >> 63u64) != 0u64
+    let carry_mid: u64 = a.lo >> 63u64
+    let hi: u64 = (a.hi << 1u64) | carry_mid
+    let lo: u64 = a.lo << 1u64
+    (U128 { hi, lo }, carry_out)
+}
+
+/// Exact `U128 / U128` returning `(quotient, remainder)`. Fails with `DivisionByZero` when `d == 0`.
+priv fn u128_div_rem(n: U128, d: U128) -> (U128, U128) fails { Error } {
+    if u128_is_zero(d) {
+        fail .DivisionByZero
+    }
+    if n < d {
+        return (u128_zero(), n)
+    }
+    // Fast path when both fit in u64.
+    if n.hi == 0u64 && d.hi == 0u64 {
+        return (u128_from_u64(n.lo / d.lo), u128_from_u64(n.lo % d.lo))
+    }
+    // Binary restoring division (128 iterations, zero heap allocs, branchless-friendly).
+    let q_hi: u64 = 0u64
+    let q_lo: u64 = 0u64
+    let rem: U128 = u128_zero()
+    for i in 0u64..128u64 {
+        let bit_idx: u64 = 127u64 - i
+        let n_bit: u64 = if bit_idx >= 64u64 {
+            (n.hi >> (bit_idx - 64u64)) & 1u64
+        } else {
+            (n.lo >> bit_idx) & 1u64
+        }
+        let (r_shl, _) = u128_shl1(rem)
+        rem = U128 { hi: r_shl.hi, lo: r_shl.lo | n_bit }
+        if rem >= d {
+            rem = u128_sub_unchecked(rem, d)
+            if bit_idx >= 64u64 {
+                q_hi = q_hi | (1u64 << (bit_idx - 64u64))
+            } else {
+                q_lo = q_lo | (1u64 << bit_idx)
+            }
+        }
+    }
+    (U128 { hi: q_hi, lo: q_lo }, rem)
+}
+
+/// Convert `i64` to its unsigned magnitude as `u64` without trapping on `std.i64.MIN`.
+@inline
+priv fn i64_unsigned_abs(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else if v == std.i64.MIN {
+        0x8000_0000_0000_0000u64
+    } else {
+        (-v).to_u64()
+    }
+}
+
+@inline
+priv fn i128_zero() -> I128 {
+    I128 { neg: false, mag: u128_zero() }
+}
+
+@inline
+priv fn i128_from_i64(v: i64) -> I128 {
+    I128 { neg: v < 0i64, mag: u128_from_u64(i64_unsigned_abs(v)) }
+}
+
+@inline
+priv fn i128_from_parts(neg: bool, mag: U128) -> I128 {
+    if u128_is_zero(mag) {
+        I128 { neg: false, mag }
+    } else {
+        I128 { neg, mag }
+    }
+}
+
+@inline
+priv fn i128_neg(a: I128) -> I128 {
+    if u128_is_zero(a.mag) {
+        a
+    } else {
+        I128 { neg: !a.neg, mag: a.mag }
+    }
+}
+
+/// Checked addition of two `I128` values.
+priv fn i128_checked_add(a: I128, b: I128) -> I128 fails { Error } {
+    if a.neg == b.neg {
+        let sum: U128 = u128_checked_add(a.mag, b.mag)?
+        i128_from_parts(a.neg, sum)
+    } else if a.mag >= b.mag {
+        i128_from_parts(a.neg, u128_sub_unchecked(a.mag, b.mag))
+    } else {
+        i128_from_parts(b.neg, u128_sub_unchecked(b.mag, a.mag))
+    }
+}
+
+/// Checked subtraction of two `I128` values.
+@inline
+priv fn i128_checked_sub(a: I128, b: I128) -> I128 fails { Error } {
+    i128_checked_add(a, i128_neg(b))?
+}
+
+/// Construct `I128` representing total nanoseconds from `(secs: i64, nanos: i32)`
+/// where `secs` and `nanos` already share signs (or either is zero).
+priv fn i128_from_secs_nanos(secs: i64, nanos: i32) -> I128 fails { Error } {
+    let ns_s: I128 = i128_from_parts(
+        secs < 0i64,
+        u64_mul_wide(i64_unsigned_abs(secs), 1_000_000_000u64),
+    )
+    let ns_n: I128 = i128_from_i64(nanos.to_i64())
+    i128_checked_add(ns_s, ns_n)?
+}
+
+/// Convert an `I128` total nanoseconds back into `(secs: i64, nanos: i32)` with matching signs.
+priv fn i128_to_secs_nanos(total: I128) -> (i64, i32) fails { Error } {
+    let (q, r) = u128_div_rem(total.mag, u128_from_u64(1_000_000_000u64))?
+    if q.hi != 0u64 {
+        fail .Overflow
+    }
+    let rem_i32: i32 = r.lo.to_i32()
+    if !total.neg {
+        if q.lo > std.i64.MAX.to_u64() {
+            fail .Overflow
+        }
+        (q.lo.to_i64(), rem_i32)
+    } else {
+        if q.lo > 0x8000_0000_0000_0000u64 {
+            fail .Overflow
+        }
+        let secs: i64 = if q.lo == 0x8000_0000_0000_0000u64 {
+            std.i64.MIN
+        } else {
+            -(q.lo.to_i64())
+        }
+        (secs, -rem_i32)
+    }
+}
+
+/// Convert `I128` to `i64` if within `std.i64.MIN..=std.i64.MAX`.
+priv fn i128_to_i64(v: I128) -> i64 fails { Error } {
+    if v.mag.hi != 0u64 {
+        fail .Overflow
+    }
+    if !v.neg {
+        if v.mag.lo > std.i64.MAX.to_u64() {
+            fail .Overflow
+        }
+        v.mag.lo.to_i64()
+    } else {
+        if v.mag.lo > 0x8000_0000_0000_0000u64 {
+            fail .Overflow
+        }
+        if v.mag.lo == 0x8000_0000_0000_0000u64 {
+            std.i64.MIN
+        } else {
+            -(v.mag.lo.to_i64())
+        }
+    }
+}

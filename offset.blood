@@ -1,0 +1,123 @@
+/// Fixed UTC time zone offset (`-25:59:59` .. `+25:59:59`, seconds in `-93599..=93599`).
+/// Matches Jiff's exact symmetric POSIX-compatible offset range so every `Offset` negates infallibly.
+namespace jiff
+
+/// Maximum supported UTC offset in seconds (`+25:59:59` = `93_599`).
+pub const OFFSET_SECONDS_MAX: i32 = 93_599i32
+/// Minimum supported UTC offset in seconds (`-25:59:59` = `-93_599`).
+pub const OFFSET_SECONDS_MIN: i32 = -93_599i32
+
+/// A fixed offset from UTC in whole seconds (`-93599..=93599`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Offset {
+    /// Offset from UTC in seconds (positive east of Greenwich, negative west).
+    pub seconds: i32,
+}
+
+/// Zero UTC offset (`+00:00`).
+pub const OFFSET_UTC: Offset = Offset { seconds: 0i32 }
+/// Minimum supported UTC offset (`-25:59:59`).
+pub const OFFSET_MIN: Offset = Offset { seconds: OFFSET_SECONDS_MIN }
+/// Maximum supported UTC offset (`+25:59:59`).
+pub const OFFSET_MAX: Offset = Offset { seconds: OFFSET_SECONDS_MAX }
+
+impl std.Default for Offset {
+    @inline
+    fn default() -> Self {
+        OFFSET_UTC
+    }
+}
+
+/// Zero UTC offset (`+00:00`).
+@inline
+pub fn Offset.utc() -> Offset {
+    OFFSET_UTC
+}
+
+/// Minimum supported `Offset` (`-25:59:59`).
+@inline
+pub fn Offset.min_value() -> Offset {
+    OFFSET_MIN
+}
+
+/// Maximum supported `Offset` (`+25:59:59`).
+@inline
+pub fn Offset.max_value() -> Offset {
+    OFFSET_MAX
+}
+
+/// Construct an `Offset` from whole seconds (`-93599..=93599`).
+@inline
+pub fn Offset.from_seconds(seconds: i32) -> Offset fails { Error } {
+    if seconds < OFFSET_SECONDS_MIN || seconds > OFFSET_SECONDS_MAX {
+        fail .OutOfRange { what: .OffsetSeconds, value: seconds.to_i64() }
+    }
+    Offset { seconds }
+}
+
+/// Construct an `Offset` from whole hours (`-25..=25`).
+@inline
+pub fn Offset.from_hours(hours: i8) -> Offset fails { Error } {
+    if hours < -25i8 || hours > 25i8 {
+        fail .OutOfRange { what: .OffsetHours, value: hours.to_i64() }
+    }
+    Offset { seconds: hours.to_i32() * 3_600i32 }
+}
+
+/// Construct an `Offset` from `(neg, hours, minutes, seconds)` where `hours in 0..=25`, `minutes in 0..=59`, `seconds in 0..=59`.
+@inline
+pub fn Offset.from_hms(neg: bool, hours: i8, minutes: i8, seconds: i8) -> Offset fails { Error } {
+    if hours < 0i8 || hours > 25i8 {
+        fail .OutOfRange { what: .OffsetHours, value: hours.to_i64() }
+    }
+    if minutes < 0i8 || minutes > 59i8 {
+        fail .OutOfRange { what: .OffsetMinutes, value: minutes.to_i64() }
+    }
+    if seconds < 0i8 || seconds > 59i8 {
+        fail .OutOfRange { what: .OffsetSeconds, value: seconds.to_i64() }
+    }
+    let total: i32 = hours.to_i32() * 3_600i32 + minutes.to_i32() * 60i32 + seconds.to_i32()
+    Offset { seconds: if neg { -total } else { total } }
+}
+
+/// Negate this offset (infallible because `OFFSET_SECONDS_MIN == -OFFSET_SECONDS_MAX`).
+@inline
+pub fn Offset.negate(o: Offset) -> Offset {
+    Offset { seconds: -o.seconds }
+}
+
+/// True iff this offset is strictly negative (`< 0`).
+@inline
+pub fn Offset.is_negative(o: Offset) -> bool {
+    o.seconds < 0i32
+}
+
+/// True iff this offset is zero (`+00:00`).
+@inline
+pub fn Offset.is_zero(o: Offset) -> bool {
+    o.seconds == 0i32
+}
+
+/// Split `o` into `(neg, hours, minutes, seconds)` with non-negative magnitudes.
+@inline
+pub fn Offset.parts(o: Offset) -> (bool, i8, i8, i8) {
+    let neg: bool = o.seconds < 0i32
+    let mag: i32 = if neg { -o.seconds } else { o.seconds }
+    let h: i8 = (mag / 3_600i32).to_i8()
+    let rem: i32 = mag % 3_600i32
+    let m: i8 = (rem / 60i32).to_i8()
+    let s: i8 = (rem % 60i32).to_i8()
+    (neg, h, m, s)
+}
+
+/// Convert a `Timestamp` into a civil `DateTime` at offset `o` (infallible by Jiff range invariants).
+@inline
+pub fn Offset.to_datetime(o: Offset, ts: Timestamp) -> DateTime {
+    ts.to_datetime(o)
+}
+
+/// Convert a civil `DateTime` into a `Timestamp` assuming offset `o`.
+@inline
+pub fn Offset.to_timestamp(o: Offset, dt: DateTime) -> Timestamp fails { Error } {
+    Timestamp.from_datetime(dt, o)?
+}

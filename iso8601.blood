@@ -1,0 +1,1420 @@
+/// ISO 8601 and RFC 9557 (IXDTF) zero-allocation byte parsers and canonical formatters for
+/// `Date`, `Time`, `DateTime`, `Offset`, `Timestamp`, `ISOWeekDate`, `Span`, `SignedDuration`,
+/// and `ParsedIxdtf`.
+namespace jiff
+
+// --- Low-level zero-allocation ASCII byte helpers ---
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+@inline
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn to_ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Parse exactly `count` ASCII digits at `buf[pos..pos + count]` into `u64` (zero allocations).
+@inline
+priv fn parse_fixed_digits(buf: [u8], pos: u64, count: u64) -> u64 fails { Error } {
+    if pos + count > buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: buf.len() }
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let b: u8 = buf[pos + i]
+        if !is_ascii_digit(b) {
+            fail .Parse { kind: .InvalidDigit, at: pos + i }
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    acc
+}
+
+/// Parse `1..=max_digits` ASCII digits starting at `pos` into `(value, next_pos)`.
+priv fn parse_var_digits(buf: [u8], pos: u64, max_digits: u64) -> (u64, u64) fails { Error } {
+    if pos >= buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: pos }
+    }
+    if !is_ascii_digit(buf[pos]) {
+        fail .Parse { kind: .InvalidDigit, at: pos }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = pos
+    let count: u64 = 0u64
+    while i < buf.len() && is_ascii_digit(buf[i]) {
+        if count >= max_digits {
+            fail .Parse { kind: .DurationOverflow, at: i }
+        }
+        let digit: u64 = (buf[i] - 48u8).to_u64()
+        let mul: u64 = acc.checked_mul(10u64) catch {
+            std.Overflow {} => fail .Parse { kind: .DurationOverflow, at: i },
+        }
+        acc = mul.checked_add(digit) catch {
+            std.Overflow {} => fail .Parse { kind: .DurationOverflow, at: i },
+        }
+        i += 1u64
+        count += 1u64
+    }
+    (acc, i)
+}
+
+/// Parse fractional decimal digits after `.` or `,` (1..=9 digits) scaled to `0..=999_999_999`.
+priv fn parse_fraction_nanos(buf: [u8], pos: u64) -> (i32, u64) fails { Error } {
+    if pos >= buf.len() || !is_ascii_digit(buf[pos]) {
+        fail .Parse { kind: .InvalidDigit, at: pos }
+    }
+    let acc: i32 = 0i32
+    let scale: i32 = 100_000_000i32
+    let i: u64 = pos
+    let digits: u64 = 0u64
+    while i < buf.len() && is_ascii_digit(buf[i]) {
+        if digits >= 9u64 {
+            fail .Parse { kind: .InvalidSyntax, at: i }
+        }
+        acc += (buf[i] - 48u8).to_i32() * scale
+        scale = scale / 10i32
+        i += 1u64
+        digits += 1u64
+    }
+    (acc, i)
+}
+
+/// Push a non-negative integer `v` zero-padded to at least `width` ASCII digits onto `b`.
+priv fn push_padded_u64(mut b: std.text.Builder, v: u64, width: u64, pad_byte: u8) {
+    let digits: [u8; 20] = [48u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    if cur == 0u64 {
+        digits[0] = 48u8
+        len = 1u64
+    } else {
+        while cur > 0u64 {
+            digits[len] = (48u64 + (cur % 10u64)).to_u8()
+            cur = cur / 10u64
+            len += 1u64
+        }
+    }
+    let pad: u64 = if width > len { width - len } else { 0u64 }
+    for _ in 0u64..pad {
+        b.push_byte(pad_byte)
+    }
+    for k in 0u64..len {
+        b.push_byte(digits[len - 1u64 - k])
+    }
+}
+
+/// Push a formatted ISO 8601 / RFC 9557 year (`YYYY` for `0..=9999`, `-00YYYY` for `-9999..=-1`).
+priv fn push_iso_year(mut b: std.text.Builder, year: i16) {
+    if year < 0i16 {
+        b.push_byte(45u8)
+        push_padded_u64(mut b, (-year.to_i64()).to_u64(), 6u64, 48u8)
+    } else {
+        push_padded_u64(mut b, year.to_u64(), 4u64, 48u8)
+    }
+}
+
+/// Push fractional nanoseconds `.fffffffff` stripped of trailing zeros (emits nothing if `nanos == 0`).
+priv fn push_iso_fraction(mut b: std.text.Builder, nanos: i32) {
+    if nanos <= 0i32 {
+        return
+    }
+    b.push_byte(46u8)
+    let buf: [u8; 9] = [48u8; 9]
+    let cur: i32 = nanos
+    for i in 0u64..9u64 {
+        buf[8u64 - i] = (48i32 + (cur % 10i32)).to_u8()
+        cur = cur / 10i32
+    }
+    let end: u64 = 9u64
+    while end > 1u64 && buf[end - 1u64] == 48u8 {
+        end -= 1u64
+    }
+    for i in 0u64..end {
+        b.push_byte(buf[i])
+    }
+}
+
+// --- Date / Time / Offset / ISOWeekDate prefix parsers ---
+
+/// Parse an ISO 8601 year (`YYYY` or `[+-]YYYYYY`, rejecting `-000000`). Returns `(year, next_pos)`.
+priv fn parse_iso_year_prefix(buf: [u8], pos: u64) -> (i16, u64) fails { Error } {
+    if pos >= buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: pos }
+    }
+    let first: u8 = buf[pos]
+    if first == 43u8 || first == 45u8 {
+        let neg: bool = first == 45u8
+        let y_u64: u64 = parse_fixed_digits(buf, pos + 1u64, 6u64)?
+        if neg && y_u64 == 0u64 {
+            fail .Parse { kind: .InvalidDate, at: pos }
+        }
+        if y_u64 > YEAR_MAX.to_u64() {
+            fail .OutOfRange { what: .Year, value: if neg { -(y_u64.to_i64()) } else { y_u64.to_i64() } }
+        }
+        let y: i16 = if neg { -(y_u64.to_i16()) } else { y_u64.to_i16() }
+        return (y, pos + 7u64)
+    }
+    let y_u64: u64 = parse_fixed_digits(buf, pos, 4u64)?
+    (y_u64.to_i16(), pos + 4u64)
+}
+
+/// Parse an ISO 8601 date prefix (`YYYY-MM-DD`, `YYYYMMDD`, `[+-]YYYYYY-MM-DD`, `[+-]YYYYYYMMDD`).
+priv fn parse_date_prefix(buf: [u8], pos: u64) -> (Date, u64) fails { Error } {
+    let (year, p) = parse_iso_year_prefix(buf, pos)?
+    if p >= buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: p }
+    }
+    let extended: bool = buf[p] == 45u8
+    if extended {
+        p += 1u64
+    }
+    let month: i8 = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+    p += 2u64
+    if extended {
+        if p >= buf.len() || buf[p] != 45u8 {
+            fail .Parse { kind: .InvalidDate, at: p }
+        }
+        p += 1u64
+    } else if p < buf.len() && buf[p] == 45u8 {
+        fail .Parse { kind: .InvalidDate, at: p }
+    }
+    let day: i8 = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+    p += 2u64
+    let d: Date = Date.new(year, month, day)?
+    (d, p)
+}
+
+/// Parse an ISO 8601 time prefix (`HH`, `HHMM`, `HH:MM`, `HHMMSS[.f]`, `HH:MM:SS[.f]`).
+priv fn parse_time_prefix(buf: [u8], pos: u64) -> (Time, u64) fails { Error } {
+    let hour: i8 = parse_fixed_digits(buf, pos, 2u64)?.to_i8()
+    let p: u64 = pos + 2u64
+    let minute: i8 = 0i8
+    let second: i8 = 0i8
+    let nanos: i32 = 0i32
+
+    if p < buf.len() && buf[p] == 58u8 {
+        // Extended format `HH:MM[:SS[.f]]`
+        p += 1u64
+        minute = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+        p += 2u64
+        if p < buf.len() && buf[p] == 58u8 {
+            p += 1u64
+            second = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+            p += 2u64
+            if p < buf.len() && (buf[p] == 46u8 || buf[p] == 44u8) {
+                let (ns, np) = parse_fraction_nanos(buf, p + 1u64)?
+                nanos = ns
+                p = np
+            }
+        } else if p < buf.len() && is_ascii_digit(buf[p]) {
+            // Reject mixed `HH:MMSS`
+            fail .Parse { kind: .InvalidTime, at: p }
+        }
+    } else if p < buf.len() && is_ascii_digit(buf[p]) {
+        // Basic format `HHMM[SS[.f]]`
+        minute = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+        p += 2u64
+        if p < buf.len() && buf[p] == 58u8 {
+            // Reject mixed `HHMM:SS`
+            fail .Parse { kind: .InvalidTime, at: p }
+        }
+        if p < buf.len() && is_ascii_digit(buf[p]) {
+            second = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+            p += 2u64
+            if p < buf.len() && (buf[p] == 46u8 || buf[p] == 44u8) {
+                let (ns, np) = parse_fraction_nanos(buf, p + 1u64)?
+                nanos = ns
+                p = np
+            }
+        }
+    }
+
+    // Clamp ISO 8601 leap second `60` to `59`, matching Jiff semantics.
+    if second == 60i8 {
+        second = 59i8
+    }
+    let t: Time = Time.new(hour, minute, second, nanos)?
+    (t, p)
+}
+
+/// Parse a UTC offset prefix (`Z`/`z`, `[+-]HH`, `[+-]HH:MM[:SS[.f]]`, `[+-]HHMM[SS[.f]]`).
+/// Returns `(offset, is_zulu, next_pos)`.
+priv fn parse_offset_prefix(
+    buf: [u8],
+    pos: u64,
+    allow_zulu: bool,
+    allow_subminute: bool,
+) -> (Offset, bool, u64) fails { Error } {
+    if pos >= buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: pos }
+    }
+    let c: u8 = buf[pos]
+    if c == 90u8 || c == 122u8 {
+        if !allow_zulu {
+            fail .Parse { kind: .InvalidOffset, at: pos }
+        }
+        return (OFFSET_UTC, true, pos + 1u64)
+    }
+    if c != 43u8 && c != 45u8 {
+        fail .Parse { kind: .InvalidOffset, at: pos }
+    }
+    let neg: bool = c == 45u8
+    let p: u64 = pos + 1u64
+    let hours: i8 = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+    p += 2u64
+    let minutes: i8 = 0i8
+    let seconds: i8 = 0i8
+
+    if p < buf.len() && buf[p] == 58u8 {
+        p += 1u64
+        minutes = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+        p += 2u64
+        if p < buf.len() && buf[p] == 58u8 {
+            if !allow_subminute {
+                fail .Parse { kind: .InvalidOffset, at: p }
+            }
+            p += 1u64
+            seconds = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+            p += 2u64
+            if p < buf.len() && (buf[p] == 46u8 || buf[p] == 44u8) {
+                let (_, np) = parse_fraction_nanos(buf, p + 1u64)?
+                p = np
+            }
+        } else if p < buf.len() && is_ascii_digit(buf[p]) {
+            fail .Parse { kind: .InvalidOffset, at: p }
+        }
+    } else if p < buf.len() && is_ascii_digit(buf[p]) {
+        minutes = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+        p += 2u64
+        if p < buf.len() && buf[p] == 58u8 {
+            fail .Parse { kind: .InvalidOffset, at: p }
+        }
+        if p < buf.len() && is_ascii_digit(buf[p]) {
+            if !allow_subminute {
+                fail .Parse { kind: .InvalidOffset, at: p }
+            }
+            seconds = parse_fixed_digits(buf, p, 2u64)?.to_i8()
+            p += 2u64
+            if p < buf.len() && (buf[p] == 46u8 || buf[p] == 44u8) {
+                let (_, np) = parse_fraction_nanos(buf, p + 1u64)?
+                p = np
+            }
+        }
+    }
+    let off: Offset = Offset.from_hms(neg, hours, minutes, seconds)?
+    (off, false, p)
+}
+
+// --- RFC 9557 (IXDTF) Annotation Scanner (Zero-Allocation Byte Scanner) ---
+
+/// Compact zero-allocation index of scanned RFC 9557 bracket annotations `[...]`.
+@derive(Copy, Eq)
+priv struct ScannedAnnotations {
+    pub has_tz: bool,
+    pub tz_is_offset: bool,
+    pub tz_critical: bool,
+    pub tz_offset: Offset,
+    pub tz_start: u64,
+    pub tz_end: u64,
+    pub has_cal: bool,
+    pub cal_start: u64,
+    pub cal_end: u64,
+    pub critical_unknown: bool,
+    pub critical_at: u64,
+}
+
+@inline
+priv fn is_tz_lead(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8 || b == 46u8
+}
+
+@inline
+priv fn is_tz_char(b: u8) -> bool {
+    is_tz_lead(b) || is_ascii_digit(b) || b == 45u8 || b == 43u8
+}
+
+@inline
+priv fn is_akey_lead(b: u8) -> bool {
+    is_ascii_lower(b) || b == 95u8
+}
+
+@inline
+priv fn is_akey_char(b: u8) -> bool {
+    is_akey_lead(b) || is_ascii_digit(b) || b == 45u8
+}
+
+@inline
+priv fn is_aval_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// Compare slice `buf[start..end]` against an ASCII literal `lit` with zero allocations.
+@inline
+priv fn slice_eq_ascii(buf: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end - start != lit.len() {
+        return false
+    }
+    for i in 0u64..lit.len() {
+        if buf[start + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive ASCII comparison of `buf[start..end]` against lowercase literal `lit`.
+@inline
+priv fn slice_eq_ascii_ci(buf: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end - start != lit.len() {
+        return false
+    }
+    for i in 0u64..lit.len() {
+        if to_ascii_lower(buf[start + i]) != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Scan a single IANA component (`TZLeadingChar TZChar*`) rejecting `.` and `..` path components.
+priv fn scan_iana_component(buf: [u8], pos: u64) -> u64 fails { Error } {
+    if pos >= buf.len() || !is_tz_lead(buf[pos]) {
+        fail .Parse { kind: .InvalidAnnotation, at: pos }
+    }
+    let p: u64 = pos + 1u64
+    while p < buf.len() && is_tz_char(buf[p]) {
+        p += 1u64
+    }
+    let len: u64 = p - pos
+    if (len == 1u64 && buf[pos] == 46u8) || (len == 2u64 && buf[pos] == 46u8 && buf[pos + 1u64] == 46u8) {
+        fail .Parse { kind: .InvalidAnnotation, at: pos }
+    }
+    p
+}
+
+/// Zero-allocation scanner for RFC 9557 annotations starting at `pos`.
+priv fn scan_rfc9557_annotations(buf: [u8], pos: u64) -> (ScannedAnnotations, u64) fails { Error } {
+    let res: ScannedAnnotations = ScannedAnnotations {
+        has_tz: false,
+        tz_is_offset: false,
+        tz_critical: false,
+        tz_offset: OFFSET_UTC,
+        tz_start: 0u64,
+        tz_end: 0u64,
+        has_cal: false,
+        cal_start: 0u64,
+        cal_end: 0u64,
+        critical_unknown: false,
+        critical_at: 0u64,
+    }
+    let p: u64 = pos
+    if p >= buf.len() || buf[p] != 91u8 {
+        return (res, p)
+    }
+
+    // Attempt optional leading time zone annotation (`[!?±HH:MM]` or `[!?IANA/Name]`).
+    let first_start: u64 = p
+    let q: u64 = p + 1u64
+    let first_crit: bool = false
+    if q < buf.len() && buf[q] == 33u8 {
+        first_crit = true
+        q += 1u64
+    }
+    if q < buf.len() && (buf[q] == 43u8 || buf[q] == 45u8) {
+        let (off, _, after_off) = parse_offset_prefix(buf, q, false, false)?
+        if after_off >= buf.len() || buf[after_off] != 93u8 {
+            fail .Parse { kind: .InvalidAnnotation, at: after_off }
+        }
+        res = ScannedAnnotations {
+            has_tz: true,
+            tz_is_offset: true,
+            tz_critical: first_crit,
+            tz_offset: off,
+            ..res
+        }
+        p = after_off + 1u64
+    } else if q < buf.len() && is_tz_lead(buf[q]) {
+        // Distinguish `[IANA/Name]` from `[key=value]` by checking for `=` after the first segment.
+        let seg_end: u64 = scan_iana_component(buf, q)?
+        if seg_end < buf.len() && buf[seg_end] == 61u8 {
+            // This bracket is a key=value annotation; rewind `p` to `first_start`.
+            p = first_start
+        } else {
+            let cur: u64 = seg_end
+            while cur < buf.len() && buf[cur] == 47u8 {
+                cur = scan_iana_component(buf, cur + 1u64)?
+            }
+            if cur >= buf.len() || buf[cur] != 93u8 {
+                fail .Parse { kind: .InvalidAnnotation, at: cur }
+            }
+            res = ScannedAnnotations {
+                has_tz: true,
+                tz_is_offset: false,
+                tz_critical: first_crit,
+                tz_start: q,
+                tz_end: cur,
+                ..res
+            }
+            p = cur + 1u64
+        }
+    } else {
+        fail .Parse { kind: .InvalidAnnotation, at: q }
+    }
+
+    // Parse zero or more `[!?key=val(-val)*]` annotations.
+    while p < buf.len() && buf[p] == 91u8 {
+        let ann_pos: u64 = p
+        p += 1u64
+        let crit: bool = false
+        if p < buf.len() && buf[p] == 33u8 {
+            crit = true
+            p += 1u64
+        }
+        let key_start: u64 = p
+        if p >= buf.len() || !is_akey_lead(buf[p]) {
+            fail .Parse { kind: .InvalidAnnotation, at: p }
+        }
+        p += 1u64
+        while p < buf.len() && is_akey_char(buf[p]) {
+            p += 1u64
+        }
+        let key_end: u64 = p
+        if p >= buf.len() || buf[p] != 61u8 {
+            fail .Parse { kind: .InvalidAnnotation, at: p }
+        }
+        p += 1u64
+        let val_start: u64 = p
+        if p >= buf.len() || !is_aval_char(buf[p]) {
+            fail .Parse { kind: .InvalidAnnotation, at: p }
+        }
+        while p < buf.len() && is_aval_char(buf[p]) {
+            p += 1u64
+        }
+        while p < buf.len() && buf[p] == 45u8 {
+            p += 1u64
+            if p >= buf.len() || !is_aval_char(buf[p]) {
+                fail .Parse { kind: .InvalidAnnotation, at: p }
+            }
+            while p < buf.len() && is_aval_char(buf[p]) {
+                p += 1u64
+            }
+        }
+        let val_end: u64 = p
+        if p >= buf.len() || buf[p] != 93u8 {
+            fail .Parse { kind: .InvalidAnnotation, at: p }
+        }
+        p += 1u64
+
+        let is_cal: bool = slice_eq_ascii(buf, key_start, key_end, "u-ca")
+        if is_cal {
+            if !res.has_cal {
+                res = ScannedAnnotations {
+                    has_cal: true,
+                    cal_start: val_start,
+                    cal_end: val_end,
+                    ..res
+                }
+            } else if crit {
+                res = ScannedAnnotations { critical_unknown: true, critical_at: ann_pos, ..res }
+            }
+            // Only `iso8601` calendar is natively supported; another calendar with `!` is an unsupported critical annotation.
+            if crit && !slice_eq_ascii_ci(buf, val_start, val_end, "iso8601") {
+                res = ScannedAnnotations { critical_unknown: true, critical_at: ann_pos, ..res }
+            }
+        } else if crit {
+            res = ScannedAnnotations { critical_unknown: true, critical_at: ann_pos, ..res }
+        }
+    }
+    (res, p)
+}
+
+// --- Public Zero-Allocation Byte Parsers (`@budget(max_heap_allocs: 0)` proven!) ---
+
+/// Parse an ISO 8601 civil `Date` from bytes (`YYYY-MM-DD`, `YYYYMMDD`, `-000044-03-15`, `+002026-12-30`).
+pub fn Date.parse_bytes(input: [u8]) -> Date fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let (d, p) = parse_date_prefix(input, 0u64)?
+    if p != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: p }
+    }
+    d
+}
+
+/// Parse an ISO 8601 civil `Date` from a string.
+@inline
+pub fn Date.parse(input: str) -> Date fails { Error } {
+    Date.parse_bytes(input)?
+}
+
+/// Parse an ISO 8601 civil `Time` from bytes (`19:57:28.123`, `19:57`, `195728`, `T19:57:28`).
+pub fn Time.parse_bytes(input: [u8]) -> Time fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let p: u64 = 0u64
+    if input[0] == 84u8 || input[0] == 116u8 {
+        p = 1u64
+    }
+    let (t, end) = parse_time_prefix(input, p)?
+    if end != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: end }
+    }
+    t
+}
+
+/// Parse an ISO 8601 civil `Time` from a string.
+@inline
+pub fn Time.parse(input: str) -> Time fails { Error } {
+    Time.parse_bytes(input)?
+}
+
+/// Parse an ISO 8601 UTC `Offset` from bytes (`Z`, `+03:00`, `-05:30:15`, `+0530`, `-04`).
+pub fn Offset.parse_bytes(input: [u8]) -> Offset fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let (off, _, end) = parse_offset_prefix(input, 0u64, true, true)?
+    if end != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: end }
+    }
+    off
+}
+
+/// Parse an ISO 8601 UTC `Offset` from a string.
+@inline
+pub fn Offset.parse(input: str) -> Offset fails { Error } {
+    Offset.parse_bytes(input)?
+}
+
+/// Parse an ISO 8601 civil `DateTime` from bytes (`2026-12-30T19:57:28.123`, `2026-12-30 19:57`, `2026-12-30`).
+/// Rejects Zulu `'Z'` suffix per Temporal/Jiff (use `Timestamp.parse_bytes` for UTC instants).
+pub fn DateTime.parse_bytes(input: [u8]) -> DateTime fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let (d, p) = parse_date_prefix(input, 0u64)?
+    if p == input.len() {
+        return DateTime { date: d, time: TIME_MIN }
+    }
+    let sep: u8 = input[p]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        fail .Parse { kind: .InvalidSyntax, at: p }
+    }
+    let (t, p2) = parse_time_prefix(input, p + 1u64)?
+    if p2 < input.len() && (input[p2] == 90u8 || input[p2] == 122u8) {
+        fail .Parse { kind: .CivilDateTimeZulu, at: p2 }
+    }
+    if p2 != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: p2 }
+    }
+    DateTime { date: d, time: t }
+}
+
+/// Parse an ISO 8601 civil `DateTime` from a string.
+@inline
+pub fn DateTime.parse(input: str) -> DateTime fails { Error } {
+    DateTime.parse_bytes(input)?
+}
+
+/// Parse an RFC 3339 / ISO 8601 / RFC 9557 `Timestamp` from bytes with zero heap allocations.
+/// Accepts `Z`/`z`/`±HH:MM[:SS]`, `T`/`t`/` ` separators, and trailing RFC 9557 `[...]` annotations;
+/// fails on unsupported critical annotations (`[!foo=bar]`).
+pub fn Timestamp.parse_bytes(input: [u8]) -> Timestamp fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let (d, p) = parse_date_prefix(input, 0u64)?
+    if p >= input.len() {
+        fail .Parse { kind: .MissingRequiredField, at: p }
+    }
+    let sep: u8 = input[p]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        fail .Parse { kind: .InvalidSyntax, at: p }
+    }
+    let (t, p2) = parse_time_prefix(input, p + 1u64)?
+    if p2 >= input.len() {
+        fail .Parse { kind: .MissingRequiredField, at: p2 }
+    }
+    let (off, _, p3) = parse_offset_prefix(input, p2, true, true)?
+    let (anns, p4) = scan_rfc9557_annotations(input, p3)?
+    if anns.critical_unknown {
+        fail .Parse { kind: .UnsupportedCriticalAnnotation, at: anns.critical_at }
+    }
+    if p4 != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: p4 }
+    }
+    Timestamp.from_datetime(DateTime { date: d, time: t }, off)?
+}
+
+/// Parse an RFC 3339 / ISO 8601 / RFC 9557 `Timestamp` from a string.
+@inline
+pub fn Timestamp.parse(input: str) -> Timestamp fails { Error } {
+    Timestamp.parse_bytes(input)?
+}
+
+/// Parse an ISO 8601 week date from bytes (`2026-W53-3`, `2026-w53-3`, `2026W533`, `-000044-W01-1`).
+/// Rejects mixed hyphenation (`2024W24-1`, `2024-W241`).
+pub fn ISOWeekDate.parse_bytes(input: [u8]) -> ISOWeekDate fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let (year, p) = parse_iso_year_prefix(input, 0u64)?
+    if p >= input.len() {
+        fail .Parse { kind: .UnexpectedEof, at: p }
+    }
+    let extended: bool = input[p] == 45u8
+    if extended {
+        p += 1u64
+    }
+    if p >= input.len() || (input[p] != 87u8 && input[p] != 119u8) {
+        fail .Parse { kind: .InvalidIsoWeek, at: p }
+    }
+    p += 1u64
+    let week: i8 = parse_fixed_digits(input, p, 2u64)?.to_i8()
+    p += 2u64
+    if extended {
+        if p >= input.len() || input[p] != 45u8 {
+            fail .Parse { kind: .InvalidIsoWeek, at: p }
+        }
+        p += 1u64
+    } else if p < input.len() && input[p] == 45u8 {
+        fail .Parse { kind: .InvalidIsoWeek, at: p }
+    }
+    let wd_num: i8 = parse_fixed_digits(input, p, 1u64)?.to_i8()
+    p += 1u64
+    if p != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: p }
+    }
+    let wd: Weekday = Weekday.from_monday_one_offset(wd_num)?
+    ISOWeekDate.new(year, week, wd)?
+}
+
+/// Parse an ISO 8601 week date from a string.
+@inline
+pub fn ISOWeekDate.parse(input: str) -> ISOWeekDate fails { Error } {
+    ISOWeekDate.parse_bytes(input)?
+}
+
+// --- RFC 9557 (IXDTF) Full Structured Parser ---
+
+/// Time zone annotation extracted from an RFC 9557 bracketed suffix (`[America/Sao_Paulo]`, `[!+03:00]`).
+@derive(Eq, Hash, Show)
+pub enum TzAnnotation {
+    Iana { pub name: str, pub critical: bool },
+    Offset { pub offset: Offset, pub critical: bool },
+}
+
+/// Complete parsed representation of an RFC 9557 Internet Extended Date/Time Format (IXDTF) string.
+@derive(Eq, Hash)
+pub struct ParsedIxdtf {
+    /// Civil date and time (defaults to midnight if time was omitted).
+    pub datetime: DateTime,
+    /// Optional explicit numeric offset (or `Offset.UTC` when `Z` was present).
+    pub offset: Option<Offset>,
+    /// True iff `Z`/`z` was used as the offset indicator.
+    pub is_zulu: bool,
+    /// Optional RFC 9557 time zone annotation (`[America/Sao_Paulo]` or `[+03:00]`).
+    pub tz_annotation: Option<TzAnnotation>,
+    /// Optional RFC 9557 calendar annotation (`[u-ca=iso8601]` -> `.Some("iso8601")`).
+    pub calendar: Option<str>,
+    /// True iff an unsupported critical annotation (e.g. `[!foo=bar]`) was encountered.
+    pub critical_unknown: bool,
+}
+
+/// Extract an ASCII slice `buf[start..end]` as an owned `str`.
+priv fn ascii_slice_to_str(buf: [u8], start: u64, end: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(end - start)
+    for i in start..end {
+        let ch: u8 = buf[i]
+        if ch < 128u8 {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+/// Parse an RFC 9557 IXDTF byte slice into `ParsedIxdtf`, exposing `critical_unknown` for inspection.
+pub fn parse_ixdtf_bytes(input: [u8]) -> ParsedIxdtf fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let (d, p) = parse_date_prefix(input, 0u64)?
+    let t: Time = TIME_MIN
+    let offset: Option<Offset> = .None
+    let is_zulu: bool = false
+
+    if p < input.len() && (input[p] == 84u8 || input[p] == 116u8 || input[p] == 32u8) {
+        let (pt, p2) = parse_time_prefix(input, p + 1u64)?
+        t = pt
+        p = p2
+        if p < input.len() && (input[p] == 90u8 || input[p] == 122u8 || input[p] == 43u8 || input[p] == 45u8) {
+            let (off, zulu, p3) = parse_offset_prefix(input, p, true, true)?
+            offset = .Some(off)
+            is_zulu = zulu
+            p = p3
+        }
+    }
+
+    let (anns, end) = scan_rfc9557_annotations(input, p)?
+    if end != input.len() {
+        fail .Parse { kind: .TrailingBytes, at: end }
+    }
+
+    let tz_ann: Option<TzAnnotation> = if !anns.has_tz {
+        .None
+    } else if anns.tz_is_offset {
+        .Some(.Offset { offset: anns.tz_offset, critical: anns.tz_critical })
+    } else {
+        .Some(.Iana { name: ascii_slice_to_str(input, anns.tz_start, anns.tz_end), critical: anns.tz_critical })
+    }
+
+    let cal: Option<str> = if anns.has_cal {
+        .Some(ascii_slice_to_str(input, anns.cal_start, anns.cal_end))
+    } else {
+        .None
+    }
+
+    ParsedIxdtf {
+        datetime: DateTime { date: d, time: t },
+        offset,
+        is_zulu,
+        tz_annotation: tz_ann,
+        calendar: cal,
+        critical_unknown: anns.critical_unknown,
+    }
+}
+
+/// Parse an RFC 9557 IXDTF string into `ParsedIxdtf` (populates `critical_unknown` without failing).
+@inline
+pub fn parse_ixdtf(input: str) -> ParsedIxdtf fails { Error } {
+    parse_ixdtf_bytes(input)?
+}
+
+/// Strictly parse an RFC 9557 IXDTF string, failing with `UnsupportedCriticalAnnotation` if `critical_unknown` is true.
+pub fn parse_ixdtf_strict(input: str) -> ParsedIxdtf fails { Error } {
+    let parsed: ParsedIxdtf = parse_ixdtf_bytes(input)?
+    if parsed.critical_unknown {
+        fail .Parse { kind: .UnsupportedCriticalAnnotation, at: 0u64 }
+    }
+    parsed
+}
+
+/// Convert `ParsedIxdtf` to a `Timestamp` if an offset or Zulu indicator is present.
+pub fn ParsedIxdtf.to_timestamp(p: ParsedIxdtf) -> Timestamp fails { Error } {
+    if p.critical_unknown {
+        fail .Parse { kind: .UnsupportedCriticalAnnotation, at: 0u64 }
+    }
+    let .Some(off) = p.offset else {
+        fail .Parse { kind: .MissingRequiredField, at: 0u64 }
+    }
+    Timestamp.from_datetime(p.datetime, off)?
+}
+
+// --- ISO 8601 Duration Parser (`P1Y2M3W4DT5H6M7.123456789S`, `-PT30M`, `PT0S`) ---
+
+/// Apply fractional nanoseconds of `unit` (`Hour`, `Minute`, `Second`, `Millisecond`, or `Microsecond`)
+/// to a non-negative builder `Span` (called from both ISO 8601 and Friendly duration parsers).
+priv fn apply_fraction_to_span(sp: Span, unit: Unit, frac_nanos: i32, at: u64) -> Span fails { Error } {
+    if frac_nanos == 0i32 {
+        return sp
+    }
+    let fn64: i64 = frac_nanos.to_i64()
+    if unit is .Hour {
+        let total_ns: i64 = fn64 * SECS_PER_HOUR
+        let mins: i64 = total_ns / NANOS_PER_MIN
+        let r1: i64 = total_ns % NANOS_PER_MIN
+        let secs: i64 = r1 / NANOS_PER_SEC
+        let r2: i64 = r1 % NANOS_PER_SEC
+        let ms: i64 = r2 / NANOS_PER_MILLI
+        let r3: i64 = r2 % NANOS_PER_MILLI
+        let us: i64 = r3 / NANOS_PER_MICRO
+        let ns: i64 = r3 % NANOS_PER_MICRO
+        return sp.try_minutes(mins)?.try_seconds(secs)?.try_milliseconds(ms)?.try_microseconds(us)?.try_nanoseconds(ns)?
+    }
+    if unit is .Minute {
+        let total_ns: i64 = fn64 * SECS_PER_MIN
+        let secs: i64 = total_ns / NANOS_PER_SEC
+        let r1: i64 = total_ns % NANOS_PER_SEC
+        let ms: i64 = r1 / NANOS_PER_MILLI
+        let r2: i64 = r1 % NANOS_PER_MILLI
+        let us: i64 = r2 / NANOS_PER_MICRO
+        let ns: i64 = r2 % NANOS_PER_MICRO
+        return sp.try_seconds(secs)?.try_milliseconds(ms)?.try_microseconds(us)?.try_nanoseconds(ns)?
+    }
+    if unit is .Second {
+        let ms: i64 = fn64 / NANOS_PER_MILLI
+        let r1: i64 = fn64 % NANOS_PER_MILLI
+        let us: i64 = r1 / NANOS_PER_MICRO
+        let ns: i64 = r1 % NANOS_PER_MICRO
+        return sp.try_milliseconds(ms)?.try_microseconds(us)?.try_nanoseconds(ns)?
+    }
+    if unit is .Millisecond {
+        // frac_nanos is scaled to 10^-9 of a millisecond => divide by 1000 for nanoseconds!
+        let total_ns: i64 = fn64 / 1_000i64
+        let us: i64 = total_ns / NANOS_PER_MICRO
+        let ns: i64 = total_ns % NANOS_PER_MICRO
+        return sp.try_microseconds(us)?.try_nanoseconds(ns)?
+    }
+    if unit is .Microsecond {
+        // frac_nanos is scaled to 10^-9 of a microsecond => divide by 1_000_000 for nanoseconds!
+        let ns: i64 = fn64 / 1_000_000i64
+        return sp.try_nanoseconds(ns)?
+    }
+    fail .Parse { kind: .FractionOnCalendarUnit, at }
+}
+
+/// Zero-allocation ISO 8601 duration parser returning a `Span`.
+pub fn Span.parse_iso_bytes(input: [u8]) -> Span fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let p: u64 = 0u64
+    let neg: bool = false
+    if input[p] == 45u8 {
+        neg = true
+        p += 1u64
+    } else if input[p] == 43u8 {
+        p += 1u64
+    }
+    if p >= input.len() || (input[p] != 80u8 && input[p] != 112u8) {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+    p += 1u64
+    if p >= input.len() {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+
+    let sp: Span = SPAN_ZERO
+    let in_time: bool = false
+    let any_unit: bool = false
+    let any_after_t: bool = false
+    let prev_rank: u8 = 255u8
+    let saw_fraction: bool = false
+
+    while p < input.len() {
+        let c: u8 = input[p]
+        if c == 84u8 || c == 116u8 {
+            if in_time || saw_fraction {
+                fail .Parse { kind: .InvalidDuration, at: p }
+            }
+            in_time = true
+            p += 1u64
+            if p >= input.len() {
+                fail .Parse { kind: .InvalidDuration, at: p }
+            }
+            continue
+        }
+        if saw_fraction {
+            fail .Parse { kind: .InvalidDuration, at: p }
+        }
+        let num_pos: u64 = p
+        let (val, p2) = parse_var_digits(input, p, 19u64)?
+        let frac: i32 = 0i32
+        let has_frac: bool = false
+        let p3: u64 = p2
+        if p3 < input.len() && (input[p3] == 46u8 || input[p3] == 44u8) {
+            let (fn_val, np) = parse_fraction_nanos(input, p3 + 1u64)?
+            frac = fn_val
+            has_frac = true
+            p3 = np
+        }
+        if p3 >= input.len() {
+            fail .Parse { kind: .UnexpectedEof, at: p3 }
+        }
+        let desig: u8 = to_ascii_upper(input[p3])
+        p = p3 + 1u64
+        any_unit = true
+
+        if !in_time {
+            if has_frac {
+                fail .Parse { kind: .FractionOnCalendarUnit, at: p3 }
+            }
+            let unit_rank: u8 = match desig {
+                89u8 => 9u8, // Y
+                77u8 => 8u8, // M
+                87u8 => 7u8, // W
+                68u8 => 6u8, // D
+                _ => fail .Parse { kind: .InvalidUnit, at: p3 },
+            }
+            if unit_rank == prev_rank {
+                fail .Parse { kind: .DuplicateUnit, at: p3 }
+            }
+            if unit_rank > prev_rank {
+                fail .Parse { kind: .OutOfOrderUnit, at: p3 }
+            }
+            prev_rank = unit_rank
+            if desig == 89u8 {
+                if val > SPAN_YEARS_MAX.to_u64() {
+                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+                }
+                sp = sp.try_years(val.to_i16())?
+            } else if desig == 77u8 {
+                if val > SPAN_MONTHS_MAX.to_u64() {
+                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+                }
+                sp = sp.try_months(val.to_i32())?
+            } else if desig == 87u8 {
+                if val > SPAN_WEEKS_MAX.to_u64() {
+                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+                }
+                sp = sp.try_weeks(val.to_i32())?
+            } else {
+                if val > SPAN_DAYS_MAX.to_u64() {
+                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+                }
+                sp = sp.try_days(val.to_i32())?
+            }
+        } else {
+            any_after_t = true
+            let unit: Unit = match desig {
+                72u8 => .Hour,   // H
+                77u8 => .Minute, // M
+                83u8 => .Second, // S
+                _ => fail .Parse { kind: .InvalidUnit, at: p3 },
+            }
+            let unit_rank: u8 = unit.rank()
+            if unit_rank == prev_rank {
+                fail .Parse { kind: .DuplicateUnit, at: p3 }
+            }
+            if unit_rank > prev_rank {
+                fail .Parse { kind: .OutOfOrderUnit, at: p3 }
+            }
+            prev_rank = unit_rank
+            if unit is .Hour {
+                if val > SPAN_HOURS_MAX.to_u64() {
+                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+                }
+                sp = sp.try_hours(val.to_i32())?
+            } else if unit is .Minute {
+                if val > SPAN_MINUTES_MAX.to_u64() {
+                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+                }
+                sp = sp.try_minutes(val.to_i64())?
+            } else {
+                if val > SPAN_SECONDS_MAX.to_u64() {
+                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+                }
+                sp = sp.try_seconds(val.to_i64())?
+            }
+            if has_frac {
+                saw_fraction = true
+                sp = apply_fraction_to_span(sp, unit, frac, p3)?
+            }
+        }
+    }
+
+    if !any_unit || (in_time && !any_after_t) {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+    if neg { sp.negate() } else { sp }
+}
+
+/// Parse an ISO 8601 duration string into a `Span`.
+@inline
+pub fn Span.parse_iso(input: str) -> Span fails { Error } {
+    Span.parse_iso_bytes(input)?
+}
+
+/// Zero-allocation ISO 8601 duration parser returning a `SignedDuration`.
+/// Rejects calendar units (`Y`, `M`, `W`, `D`) per Jiff (`P1D` cannot parse into `SignedDuration`).
+pub fn SignedDuration.parse_iso_bytes(input: [u8]) -> SignedDuration fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let p: u64 = 0u64
+    let neg: bool = false
+    if input[p] == 45u8 {
+        neg = true
+        p += 1u64
+    } else if input[p] == 43u8 {
+        p += 1u64
+    }
+    if p >= input.len() || (input[p] != 80u8 && input[p] != 112u8) {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+    p += 1u64
+    if p >= input.len() || (input[p] != 84u8 && input[p] != 116u8) {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+    p += 1u64
+    if p >= input.len() {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+
+    let total_ns: U128 = u128_zero()
+    let prev_rank: u8 = 255u8
+    let saw_fraction: bool = false
+    let any_unit: bool = false
+
+    while p < input.len() {
+        if saw_fraction {
+            fail .Parse { kind: .InvalidDuration, at: p }
+        }
+        let (val, p2) = parse_var_digits(input, p, 20u64)?
+        let frac: i32 = 0i32
+        let has_frac: bool = false
+        let p3: u64 = p2
+        if p3 < input.len() && (input[p3] == 46u8 || input[p3] == 44u8) {
+            let (fn_val, np) = parse_fraction_nanos(input, p3 + 1u64)?
+            frac = fn_val
+            has_frac = true
+            p3 = np
+        }
+        if p3 >= input.len() {
+            fail .Parse { kind: .UnexpectedEof, at: p3 }
+        }
+        let desig: u8 = to_ascii_upper(input[p3])
+        p = p3 + 1u64
+        any_unit = true
+
+        let (rank, unit_ns, frac_mult) = match desig {
+            72u8 => (5u8, NANOS_PER_HOUR.to_u64(), SECS_PER_HOUR.to_u64()),
+            77u8 => (4u8, NANOS_PER_MIN.to_u64(), SECS_PER_MIN.to_u64()),
+            83u8 => (3u8, NANOS_PER_SEC.to_u64(), 1u64),
+            _ => fail .Parse { kind: .InvalidUnit, at: p3 },
+        }
+        if rank == prev_rank {
+            fail .Parse { kind: .DuplicateUnit, at: p3 }
+        }
+        if rank > prev_rank {
+            fail .Parse { kind: .OutOfOrderUnit, at: p3 }
+        }
+        prev_rank = rank
+
+        let add_whole: U128 = u64_mul_wide(val, unit_ns)
+        total_ns = u128_checked_add(total_ns, add_whole)?
+        if has_frac {
+            saw_fraction = true
+            let add_frac: U128 = u64_mul_wide(frac.to_u64(), frac_mult)
+            total_ns = u128_checked_add(total_ns, add_frac)?
+        }
+    }
+
+    if !any_unit {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+    let (secs, nanos) = i128_to_secs_nanos(i128_from_parts(neg, total_ns))?
+    SignedDuration { secs, nanos }
+}
+
+/// Parse an ISO 8601 duration string into a `SignedDuration`.
+@inline
+pub fn SignedDuration.parse_iso(input: str) -> SignedDuration fails { Error } {
+    SignedDuration.parse_iso_bytes(input)?
+}
+
+// --- ISO 8601 & RFC 9557 Canonical Formatters + `std.Show` Implementations ---
+
+/// Format `d` as ISO 8601 (`2026-12-30`, `-000044-03-15`).
+pub fn Date.to_iso_string(d: Date) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(13u64)
+    push_iso_year(mut b, d.year)
+    b.push_byte(45u8)
+    push_padded_u64(mut b, d.month.to_u64(), 2u64, 48u8)
+    b.push_byte(45u8)
+    push_padded_u64(mut b, d.day.to_u64(), 2u64, 48u8)
+    b.finish()
+}
+
+impl std.Show for Date {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_iso_string())
+    }
+}
+
+/// Format `t` as ISO 8601 (`19:57:28`, `19:57:28.123456789`).
+pub fn Time.to_iso_string(t: Time) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(18u64)
+    push_padded_u64(mut b, t.hour.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, t.minute.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, t.second.to_u64(), 2u64, 48u8)
+    push_iso_fraction(mut b, t.nanosecond)
+    b.finish()
+}
+
+impl std.Show for Time {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_iso_string())
+    }
+}
+
+/// Format `dt` as ISO 8601 (`2026-12-30T19:57:28.123456789`).
+pub fn DateTime.to_iso_string(dt: DateTime) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    push_iso_year(mut b, dt.date.year)
+    b.push_byte(45u8)
+    push_padded_u64(mut b, dt.date.month.to_u64(), 2u64, 48u8)
+    b.push_byte(45u8)
+    push_padded_u64(mut b, dt.date.day.to_u64(), 2u64, 48u8)
+    b.push_byte(84u8)
+    push_padded_u64(mut b, dt.time.hour.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.minute.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.second.to_u64(), 2u64, 48u8)
+    push_iso_fraction(mut b, dt.time.nanosecond)
+    b.finish()
+}
+
+impl std.Show for DateTime {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_iso_string())
+    }
+}
+
+/// Write ISO 8601 offset (`+00:00`, `-03:00`, `+05:30:15`) into `b`.
+priv fn push_iso_offset(mut b: std.text.Builder, o: Offset) {
+    let (neg, h, m, s) = o.parts()
+    b.push_byte(if neg { 45u8 } else { 43u8 })
+    push_padded_u64(mut b, h.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, m.to_u64(), 2u64, 48u8)
+    if s != 0i8 {
+        b.push_byte(58u8)
+        push_padded_u64(mut b, s.to_u64(), 2u64, 48u8)
+    }
+}
+
+/// Format `o` as ISO 8601 (`+00:00`, `-03:00`, `+05:30:15`).
+pub fn Offset.to_iso_string(o: Offset) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(9u64)
+    push_iso_offset(mut b, o)
+    b.finish()
+}
+
+impl std.Show for Offset {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_iso_string())
+    }
+}
+
+/// Format `ts` as RFC 3339 / ISO 8601 UTC (`2026-12-30T19:57:28.123456789Z`).
+pub fn Timestamp.to_iso_string(ts: Timestamp) -> str {
+    let dt: DateTime = ts.to_datetime(OFFSET_UTC)
+    let b: std.text.Builder = std.text.Builder.with_capacity(33u64)
+    push_iso_year(mut b, dt.date.year)
+    b.push_byte(45u8)
+    push_padded_u64(mut b, dt.date.month.to_u64(), 2u64, 48u8)
+    b.push_byte(45u8)
+    push_padded_u64(mut b, dt.date.day.to_u64(), 2u64, 48u8)
+    b.push_byte(84u8)
+    push_padded_u64(mut b, dt.time.hour.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.minute.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.second.to_u64(), 2u64, 48u8)
+    push_iso_fraction(mut b, dt.time.nanosecond)
+    b.push_byte(90u8)
+    b.finish()
+}
+
+/// Format `ts` projected at `offset` (`2026-12-30T16:57:28-03:00`).
+pub fn Timestamp.to_iso_string_with_offset(ts: Timestamp, offset: Offset) -> str {
+    let dt: DateTime = ts.to_datetime(offset)
+    let b: std.text.Builder = std.text.Builder.with_capacity(41u64)
+    push_iso_year(mut b, dt.date.year)
+    b.push_byte(45u8)
+    push_padded_u64(mut b, dt.date.month.to_u64(), 2u64, 48u8)
+    b.push_byte(45u8)
+    push_padded_u64(mut b, dt.date.day.to_u64(), 2u64, 48u8)
+    b.push_byte(84u8)
+    push_padded_u64(mut b, dt.time.hour.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.minute.to_u64(), 2u64, 48u8)
+    b.push_byte(58u8)
+    push_padded_u64(mut b, dt.time.second.to_u64(), 2u64, 48u8)
+    push_iso_fraction(mut b, dt.time.nanosecond)
+    push_iso_offset(mut b, offset)
+    b.finish()
+}
+
+impl std.Show for Timestamp {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_iso_string())
+    }
+}
+
+/// Format `w` as ISO 8601 week date (`2026-W53-3`).
+pub fn ISOWeekDate.to_iso_string(w: ISOWeekDate) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(13u64)
+    push_iso_year(mut b, w.year)
+    b.push_str("-W")
+    push_padded_u64(mut b, w.week.to_u64(), 2u64, 48u8)
+    b.push_byte(45u8)
+    b.push_u64(w.weekday.to_monday_one_offset().to_u64())
+    b.finish()
+}
+
+impl std.Show for ISOWeekDate {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_iso_string())
+    }
+}
+
+/// Format `p` back to canonical RFC 9557 IXDTF string.
+pub fn ParsedIxdtf.to_iso_string(p: ParsedIxdtf) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    b.push_str(p.datetime.to_iso_string())
+    if p.is_zulu {
+        b.push_byte(90u8)
+    } else if p.offset is .Some(off) {
+        push_iso_offset(mut b, off)
+    }
+    if p.tz_annotation is .Some(tz) {
+        b.push_byte(91u8)
+        match tz {
+            .Iana { name, critical } => {
+                if critical { b.push_byte(33u8) }
+                b.push_str(name)
+            },
+            .Offset { offset, critical } => {
+                if critical { b.push_byte(33u8) }
+                push_iso_offset(mut b, offset)
+            },
+        }
+        b.push_byte(93u8)
+    }
+    if p.calendar is .Some(cal) {
+        b.push_str("[u-ca=")
+        b.push_str(cal)
+        b.push_byte(93u8)
+    }
+    b.finish()
+}
+
+/// Format `sp` as ISO 8601 duration (`P1Y2M3W4DT5H6M7.123456789S`, `-PT30M`, `PT0S`).
+pub fn Span.to_iso_string(sp: Span) -> str {
+    if sp.is_zero() {
+        return "PT0S"
+    }
+    let neg: bool = sp.is_negative()
+    let a: Span = sp.abs()
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    if neg {
+        b.push_byte(45u8)
+    }
+    b.push_byte(80u8)
+    if a.years != 0i16 {
+        b.push_u64(a.years.to_u64())
+        b.push_byte(89u8)
+    }
+    if a.months != 0i32 {
+        b.push_u64(a.months.to_u64())
+        b.push_byte(77u8)
+    }
+    if a.weeks != 0i32 {
+        b.push_u64(a.weeks.to_u64())
+        b.push_byte(87u8)
+    }
+    if a.days != 0i32 {
+        b.push_u64(a.days.to_u64())
+        b.push_byte(68u8)
+    }
+    let has_subsec: bool = a.seconds != 0i64 || a.milliseconds != 0i64 || a.microseconds != 0i64 || a.nanoseconds != 0i64
+    if a.hours != 0i32 || a.minutes != 0i64 || has_subsec {
+        b.push_byte(84u8)
+        if a.hours != 0i32 {
+            b.push_u64(a.hours.to_u64())
+            b.push_byte(72u8)
+        }
+        if a.minutes != 0i64 {
+            b.push_u64(a.minutes.to_u64())
+            b.push_byte(77u8)
+        }
+        if has_subsec {
+            // Combine seconds + ms + us + ns into exact whole seconds + subsec nanoseconds using U128.
+            let sub_ns: U128 = u128_from_u64(a.nanoseconds.to_u64())
+            let u_ns: U128 = u64_mul_wide(a.microseconds.to_u64(), NANOS_PER_MICRO.to_u64())
+            let m_ns: U128 = u64_mul_wide(a.milliseconds.to_u64(), NANOS_PER_MILLI.to_u64())
+            let s_ns: U128 = u64_mul_wide(a.seconds.to_u64(), NANOS_PER_SEC.to_u64())
+            let sum1: U128 = u128_checked_add(sub_ns, u_ns) ?? sub_ns
+            let sum2: U128 = u128_checked_add(sum1, m_ns) ?? sum1
+            let total: U128 = u128_checked_add(sum2, s_ns) ?? sum2
+            let (whole_s, rem_ns) = u128_div_rem(total, u128_from_u64(NANOS_PER_SEC.to_u64())) ?? (u128_zero(), u128_zero())
+            b.push_u64(whole_s.lo)
+            push_iso_fraction(mut b, rem_ns.lo.to_i32())
+            b.push_byte(83u8)
+        }
+    }
+    b.finish()
+}
+
+impl std.Show for Span {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_iso_string())
+    }
+}
+
+/// Format `d` as ISO 8601 duration (`PT2H30M0.123456789S`, `-PT30M`, `PT0S`).
+pub fn SignedDuration.to_iso_string(d: SignedDuration) -> str {
+    if d.is_zero() {
+        return "PT0S"
+    }
+    let neg: bool = d.is_negative()
+    let mag_secs: u64 = i64_unsigned_abs(d.secs)
+    let mag_nanos: i32 = if d.nanos < 0i32 { -d.nanos } else { d.nanos }
+    let hours: u64 = mag_secs / 3_600u64
+    let rem_h: u64 = mag_secs % 3_600u64
+    let mins: u64 = rem_h / 60u64
+    let secs: u64 = rem_h % 60u64
+
+    let b: std.text.Builder = std.text.Builder.with_capacity(36u64)
+    if neg {
+        b.push_byte(45u8)
+    }
+    b.push_str("PT")
+    if hours != 0u64 {
+        b.push_u64(hours)
+        b.push_byte(72u8)
+    }
+    if mins != 0u64 {
+        b.push_u64(mins)
+        b.push_byte(77u8)
+    }
+    if secs != 0u64 || mag_nanos != 0i32 {
+        b.push_u64(secs)
+        push_iso_fraction(mut b, mag_nanos)
+        b.push_byte(83u8)
+    }
+    b.finish()
+}
+
+impl std.Show for SignedDuration {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_iso_string())
+    }
+}

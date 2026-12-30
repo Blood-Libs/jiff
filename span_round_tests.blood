@@ -1,0 +1,218 @@
+/// Unit & upstream tests for `Span`, calendar arithmetic (month clamping, `until`/`since`),
+/// and all 9 TC39 Temporal / Jiff `RoundMode` modes across `Time`, `DateTime`, `Timestamp`,
+/// `Offset`, `SignedDuration`, and `Span`.
+namespace jiff
+
+test "span: fluent builder, consistent-sign normalization, and bounds validation" {
+    let sp: Span = Span.new().years(1i16).months(2i32).days(3i32).hours(4i32)
+    assert sp.years == 1i16 && sp.months == 2i32 && sp.days == 3i32 && sp.hours == 4i32
+    assert sp.is_positive() && !sp.is_negative() && !sp.is_zero()
+    assert sp.largest_unit() is .Year
+    assert sp.smallest_unit() is .Hour
+
+    // Setting a negative field flips all prior fields to negative (Jiff/Temporal consistent sign).
+    let flipped: Span = sp.minutes(-5i64)
+    assert flipped.years == -1i16 && flipped.months == -2i32 && flipped.days == -3i32
+        && flipped.hours == -4i32 && flipped.minutes == -5i64
+    assert flipped.is_negative()
+    assert flipped.abs() == sp.minutes(5i64)
+
+    // Setting zero clears only that field without flipping sign.
+    let cleared: Span = flipped.days(0i32)
+    assert cleared.days == 0i32 && cleared.years == -1i16 && cleared.minutes == -5i64
+
+    // Out-of-range checks via `try_*`.
+    assert (try Span.new().try_years(20_000i16)).is_err()
+    assert (try Span.new().try_months(240_000i32)).is_err()
+    assert (try Span.new().try_nanoseconds(std.i64.MIN)).is_err()
+}
+
+test "calendar arithmetic: month/year clamping, DateTime carry, and Date/DateTime until & since" {
+    // Classic end-of-month clamping vectors from Temporal / Jiff.
+    let jan31_2024: Date = Date.new(2024i16, 1i8, 31i8)?
+    assert jan31_2024.checked_add_span(Span.new().months(1i32))? == Date.new(2024i16, 2i8, 29i8)?
+
+    let jan31_2023: Date = Date.new(2023i16, 1i8, 31i8)?
+    assert jan31_2023.checked_add_span(Span.new().months(1i32))? == Date.new(2023i16, 2i8, 28i8)?
+
+    let feb29_2024: Date = Date.new(2024i16, 2i8, 29i8)?
+    assert feb29_2024.checked_add_span(Span.new().years(1i16))? == Date.new(2025i16, 2i8, 28i8)?
+    assert feb29_2024.checked_sub_span(Span.new().years(1i16))? == Date.new(2023i16, 2i8, 28i8)?
+    assert Date.new(2024i16, 3i8, 31i8)?.checked_sub_span(Span.new().months(1i32))? == Date.new(2024i16, 2i8, 29i8)?
+
+    // DateTime add/sub with midnight carry across leap day.
+    let dt1: DateTime = DateTime.new(2024i16, 2i8, 28i8, 23i8, 30i8, 0i8, 0i32)?
+    assert dt1.checked_add_span(Span.new().hours(2i32))? == DateTime.new(2024i16, 2i8, 29i8, 1i8, 30i8, 0i8, 0i32)?
+    let dt2: DateTime = DateTime.new(1995i16, 12i8, 7i8, 3i8, 24i8, 30i8, 3_500i32)?
+    assert dt2.checked_sub_span(Span.new().years(20i16).months(4i32).nanoseconds(500i64))?
+        == DateTime.new(1975i16, 8i8, 7i8, 3i8, 24i8, 30i8, 3_000i32)?
+
+    // Upstream Jiff `until_months_no_balance` & `until_extremes` vectors!
+    assert Date.new(2023i16, 5i8, 31i8)?.until(Date.new(2024i16, 4i8, 30i8)?, .Month)?
+        == Span.new().months(10i32).days(30i32)
+    assert Date.new(2023i16, 5i8, 31i8)?.until(Date.new(2023i16, 6i8, 30i8)?, .Month)?
+        == Span.new().days(30i32)
+    assert Date.new(-9999i16, 12i8, 1i8)?.until(Date.new(-9999i16, 1i8, 2i8)?, .Month)?
+        == Span.new().months(-10i32).days(-30i32)
+    assert Date.new(9999i16, 1i8, 2i8)?.until(Date.new(9999i16, 12i8, 1i8)?, .Month)?
+        == Span.new().months(10i32).days(29i32)
+
+    // Upstream Jiff DateTime.since example: 2024-08-01T19:29:13.123456789 to 2024-12-26T12:49:00
+    let commented: DateTime = DateTime.new(2024i16, 8i8, 1i8, 19i8, 29i8, 13i8, 123_456_789i32)?
+    let now: DateTime = DateTime.new(2024i16, 12i8, 26i8, 12i8, 49i8, 0i8, 0i32)?
+    let elapsed: Span = now.since(commented, .Year)?
+    // Wait: `now.since(commented)` measures backward from `now` to `commented` and negates; let's check both `until` and `since`!
+    let forward: Span = commented.until(now, .Year)?
+    assert forward == Span.new().months(4i32).days(24i32).hours(17i32).minutes(19i64).seconds(46i64)
+        .milliseconds(876i64).microseconds(543i64).nanoseconds(211i64)
+    assert commented.checked_add_span(forward)? == now
+    assert elapsed.is_positive()
+    assert now.checked_sub_span(elapsed)? == commented
+}
+
+test "round: all 9 RoundModes verified on positive, negative, odd-tie, even-tie, and non-tie values" {
+    // Increment = 2 so ties occur at odd integers (1, 3, 5, -1, -3, -5):
+    // For qty = +3 (quotient=1 odd, rem=+1, tie between +2 and +4):
+    assert RoundMode.Ceil.round_i64(3i64, 2i64)? == 4i64
+    assert RoundMode.Floor.round_i64(3i64, 2i64)? == 2i64
+    assert RoundMode.Expand.round_i64(3i64, 2i64)? == 4i64
+    assert RoundMode.Trunc.round_i64(3i64, 2i64)? == 2i64
+    assert RoundMode.HalfCeil.round_i64(3i64, 2i64)? == 4i64
+    assert RoundMode.HalfFloor.round_i64(3i64, 2i64)? == 2i64
+    assert RoundMode.HalfExpand.round_i64(3i64, 2i64)? == 4i64
+    assert RoundMode.HalfTrunc.round_i64(3i64, 2i64)? == 2i64
+    assert RoundMode.HalfEven.round_i64(3i64, 2i64)? == 4i64 // quotient 1 is odd -> rounds to 2*2=4
+
+    // For qty = +5 (quotient=2 even, rem=+1, tie between +4 and +6):
+    assert RoundMode.HalfEven.round_i64(5i64, 2i64)? == 4i64 // quotient 2 is even -> stays 4
+    assert RoundMode.HalfExpand.round_i64(5i64, 2i64)? == 6i64
+
+    // For qty = -3 (quotient=-1 odd, rem=-1, tie between -2 and -4):
+    assert RoundMode.Ceil.round_i64(-3i64, 2i64)? == -2i64
+    assert RoundMode.Floor.round_i64(-3i64, 2i64)? == -4i64
+    assert RoundMode.Expand.round_i64(-3i64, 2i64)? == -4i64
+    assert RoundMode.Trunc.round_i64(-3i64, 2i64)? == -2i64
+    assert RoundMode.HalfCeil.round_i64(-3i64, 2i64)? == -2i64
+    assert RoundMode.HalfFloor.round_i64(-3i64, 2i64)? == -4i64
+    assert RoundMode.HalfExpand.round_i64(-3i64, 2i64)? == -4i64
+    assert RoundMode.HalfTrunc.round_i64(-3i64, 2i64)? == -2i64
+    assert RoundMode.HalfEven.round_i64(-3i64, 2i64)? == -4i64
+
+    // For qty = -5 (quotient=-2 even, rem=-1, tie between -4 and -6):
+    assert RoundMode.HalfEven.round_i64(-5i64, 2i64)? == -4i64
+    assert RoundMode.HalfExpand.round_i64(-5i64, 2i64)? == -6i64
+
+    // Non-tie: increment 10, +13 (closer to 10) and +17 (closer to 20), -13 and -17:
+    assert RoundMode.Ceil.round_i64(13i64, 10i64)? == 20i64
+    assert RoundMode.Floor.round_i64(17i64, 10i64)? == 10i64
+    assert RoundMode.HalfExpand.round_i64(13i64, 10i64)? == 10i64
+    assert RoundMode.HalfExpand.round_i64(17i64, 10i64)? == 20i64
+    assert RoundMode.HalfTrunc.round_i64(-17i64, 10i64)? == -20i64
+    assert RoundMode.HalfCeil.round_i64(-13i64, 10i64)? == -10i64
+}
+
+test "round: Time, DateTime, Timestamp, Offset, SignedDuration, and Span (invariant + calendar-relative)" {
+    // Time rounding with increment 15 minutes & midnight wrap.
+    let t: Time = Time.new(14i8, 37i8, 30i8, 0i32)?
+    assert t.round(RoundOptions.new().smallest(.Minute).increment(15i64))? == Time.new(14i8, 45i8, 0i8, 0i32)?
+    assert t.round(RoundOptions.new().smallest(.Minute).increment(15i64).mode(.Trunc))? == Time.new(14i8, 30i8, 0i8, 0i32)?
+    assert Time.new(23i8, 59i8, 59i8, 0i32)?.round(RoundOptions.new().smallest(.Minute))? == TIME_MIN
+
+    // DateTime rounding carries midnight rollover into next day, and supports Unit.Day!
+    let dt_late: DateTime = DateTime.new(2024i16, 2i8, 28i8, 23i8, 59i8, 59i8, 0i32)?
+    assert dt_late.round(RoundOptions.new().smallest(.Minute))? == DateTime.new(2024i16, 2i8, 29i8, 0i8, 0i8, 0i8, 0i32)?
+    assert DateTime.new(2024i16, 2i8, 28i8, 12i8, 0i8, 0i8, 0i32)?.round(RoundOptions.new().smallest(.Day).mode(.HalfExpand))?
+        == DateTime.new(2024i16, 2i8, 29i8, 0i8, 0i8, 0i8, 0i32)?
+
+    // Timestamp rounding (positive & negative).
+    let ts: Timestamp = Timestamp.new(100i64, 600_000_000i32)?
+    assert ts.round(RoundOptions.new().smallest(.Second).mode(.HalfExpand))? == Timestamp.new(101i64, 0i32)?
+    assert ts.round(RoundOptions.new().smallest(.Second).mode(.Trunc))? == Timestamp.new(100i64, 0i32)?
+    let ts_neg: Timestamp = Timestamp.new(-100i64, -600_000_000i32)?
+    assert ts_neg.round(RoundOptions.new().smallest(.Second).mode(.HalfExpand))? == Timestamp.new(-101i64, 0i32)?
+    assert ts_neg.round(RoundOptions.new().smallest(.Second).mode(.Ceil))? == Timestamp.new(-100i64, 0i32)?
+
+    // Offset rounding.
+    let off: Offset = Offset.from_hms(false, 5i8, 30i8, 35i8)?
+    assert off.round(RoundOptions.new().smallest(.Minute))? == Offset.from_hms(false, 5i8, 31i8, 0i8)?
+
+    // SignedDuration rounding.
+    let sd: SignedDuration = SignedDuration.new(3_690i64, 0i32)? // 1h 1m 30s
+    assert sd.round(RoundOptions.new().smallest(.Minute).mode(.HalfExpand))? == SignedDuration.new(3_720i64, 0i32)?
+    assert sd.round(RoundOptions.new().smallest(.Minute).mode(.HalfEven))? == SignedDuration.new(3_720i64, 0i32)? // 61m -> even 62m!
+    assert sd.round(RoundOptions.new().smallest(.Minute).mode(.Trunc))? == SignedDuration.new(3_660i64, 0i32)?
+
+    // Span rounding (upstream Jiff examples!).
+    let sp1: Span = Span.new().hours(1i32).minutes(59i64)
+    assert sp1.round(SpanRound.new().smallest(.Hour))? == Span.new().hours(2i32)
+    assert sp1.round(SpanRound.new().smallest(.Hour).mode(.Trunc))? == Span.new().hours(1i32)
+
+    // Calendar-relative Span rounding to nearest Year (upstream Jiff `date.rs` doc test!):
+    // 2024-03-15 -> 2030-09-13 rounds to 6 years; 2024-03-15 -> 2030-09-14 rounds to 7 years!
+    let rel: Date = Date.new(2024i16, 3i8, 15i8)?
+    let sp_lo: Span = rel.until(Date.new(2030i16, 9i8, 13i8)?, .Year)?
+    let sp_hi: Span = rel.until(Date.new(2030i16, 9i8, 14i8)?, .Year)?
+    assert sp_lo.round(SpanRound.new().smallest(.Year).mode(.HalfExpand).relative_date(rel))? == Span.new().years(6i16)
+    assert sp_hi.round(SpanRound.new().smallest(.Year).mode(.HalfExpand).relative_date(rel))? == Span.new().years(7i16)
+
+    // Increment validation errors matching upstream `util/round.rs` tests.
+    assert (try sp1.round(SpanRound.new().smallest(.Minute).increment(7i64))).is_err()
+    assert (try sp1.round(SpanRound.new().smallest(.Hour).increment(24i64))).is_err()
+    assert (try sp1.round(SpanRound.new().smallest(.Second).increment(0i64))).is_err()
+    assert (try sp1.round(SpanRound.new().smallest(.Day).increment(1_000_000_001i64))).is_err()
+    assert (try sd.round(RoundOptions.new().smallest(.Day))).is_err()
+}
+
+test "span: checked_add, checked_sub, total, Timestamp.until/since, Show, and Error.format" {
+    let a: Span = Span.new().hours(1i32).minutes(45i64)
+    let b: Span = Span.new().minutes(30i64)
+    assert a.checked_add(b, .None)? == Span.new().hours(2i32).minutes(15i64)
+    assert a.checked_sub(b, .None)? == Span.new().hours(1i32).minutes(15i64)
+
+    let rel: DateTime = DateTime.new(2024i16, 1i8, 31i8, 0i8, 0i8, 0i8, 0i32)?
+    let cal_sum: Span = Span.new().months(1i32).checked_add(Span.new().days(1i32), .Some(rel))?
+    assert rel.checked_add_span(cal_sum)? == DateTime.new(2024i16, 3i8, 1i8, 0i8, 0i8, 0i8, 0i32)?
+
+    // Span.total invariant & calendar-relative.
+    assert Span.new().hours(1i32).minutes(30i64).total(.Hour, .None)? == 1.5f64
+    let leap_yr_days: f64 = Span.new().years(1i16).total(.Day, .Some(DateTime.new(2024i16, 1i8, 1i8, 0i8, 0i8, 0i8, 0i32)?))?
+    assert leap_yr_days == 366.0f64
+    let non_leap_days: f64 = Span.new().years(1i16).total(.Day, .Some(DateTime.new(2023i16, 1i8, 1i8, 0i8, 0i8, 0i8, 0i32)?))?
+    assert non_leap_days == 365.0f64
+
+    // Timestamp arithmetic & until/since (upstream Jiff doc vector!).
+    let ts1: Timestamp = Timestamp.parse("2024-05-03 23:30:00.123Z")?
+    let ts2: Timestamp = Timestamp.parse("2024-02-25 07Z")?
+    assert ts1.duration_since(ts2) == SignedDuration.new(5_934_600i64, 123_000_000i32)?
+    assert ts1.since(ts2, .Hour)? == Span.new().hours(1_648i32).minutes(30i64).milliseconds(123i64)
+    assert ts2.checked_add_span(Span.new().hours(1_648i32).minutes(30i64).milliseconds(123i64))? == ts1
+
+    // Time wrapping arithmetic.
+    let t_late: Time = Time.new(23i8, 30i8, 0i8, 0i32)?
+    assert t_late.wrapping_add_span(Span.new().hours(2i32))? == Time.new(1i8, 30i8, 0i8, 0i32)?
+    assert t_late.wrapping_sub_span(Span.new().hours(24i32))? == t_late
+    assert Time.new(10i8, 0i8, 0i8, 0i32)?.until(Time.new(11i8, 30i8, 0i8, 0i32)?, .Hour)?
+        == Span.new().hours(1i32).minutes(30i64)
+
+    // std.Show string interpolation across all public types.
+    let d: Date = Date.new(2026i16, 12i8, 30i8)?
+    let t: Time = Time.new(19i8, 57i8, 28i8, 0i32)?
+    let dt: DateTime = DateTime.from_parts(d, t)
+    let off: Offset = Offset.from_hours(-3i8)?
+    let iwd: ISOWeekDate = d.iso_week_date()
+    assert "${d}" == "2026-12-30"
+    assert "${t}" == "19:57:28"
+    assert "${dt}" == "2026-12-30T19:57:28"
+    assert "${off}" == "-03:00"
+    assert "${iwd}" == "2026-W53-3"
+    assert "${Span.new().hours(2i32).minutes(30i64)}" == "PT2H30M"
+    assert "${SignedDuration.from_secs(90i64)}" == "PT1M30S"
+
+    // Error.format diagnostics.
+    assert Error.Overflow.format().contains("overflow")
+    assert Error.DivisionByZero.format().contains("zero")
+    assert (Error.OutOfRange { what: .Year, value: 10_000i64 }).format().contains("year")
+    assert (Error.Parse { kind: .UnsupportedCriticalAnnotation, at: 20u64 }).format().contains("critical")
+    assert (Error.InvalidUnitConfig { kind: .IncrementMustDivide }).format().contains("divide")
+    assert (Error.Format { kind: .NegativeYearUnsupported }).format().contains("RFC 2822")
+}

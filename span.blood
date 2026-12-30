@@ -1,0 +1,654 @@
+/// `Unit` enumeration and multi-unit calendar/time `Span` type with Temporal/Jiff
+/// consistent-sign invariant, fluent builders, exact bounds, and duration conversions.
+namespace jiff
+
+/// Maximum absolute values for each `Span` unit (matching `BurntSushi/jiff` symmetric bounds).
+pub const SPAN_YEARS_MAX: i16 = 19_998i16
+pub const SPAN_MONTHS_MAX: i32 = 239_976i32
+pub const SPAN_WEEKS_MAX: i32 = 1_043_497i32
+pub const SPAN_DAYS_MAX: i32 = 7_304_484i32
+pub const SPAN_HOURS_MAX: i32 = 175_307_616i32
+pub const SPAN_MINUTES_MAX: i64 = 10_518_456_960i64
+pub const SPAN_SECONDS_MAX: i64 = 631_107_417_600i64
+pub const SPAN_MILLIS_MAX: i64 = 631_107_417_600_000i64
+pub const SPAN_MICROS_MAX: i64 = 631_107_417_600_000_000i64
+pub const SPAN_NANOS_MAX: i64 = 9_223_372_036_854_775_807i64
+
+/// Calendar and clock time units ordered strictly from smallest (`Nanosecond`) to largest (`Year`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Unit {
+    Nanosecond,
+    Microsecond,
+    Millisecond,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+/// True iff `u` is a calendar unit (`Day`, `Week`, `Month`, or `Year`).
+@inline
+pub fn Unit.is_calendar(u: Unit) -> bool {
+    u >= .Day
+}
+
+/// True iff `u` is a time unit (`Nanosecond` .. `Hour`).
+@inline
+pub fn Unit.is_time(u: Unit) -> bool {
+    u <= .Hour
+}
+
+/// Rank of `u` from `0` (`Nanosecond`) to `9` (`Year`).
+@inline
+pub fn Unit.rank(u: Unit) -> u8 {
+    match u {
+        .Nanosecond => 0u8,
+        .Microsecond => 1u8,
+        .Millisecond => 2u8,
+        .Second => 3u8,
+        .Minute => 4u8,
+        .Hour => 5u8,
+        .Day => 6u8,
+        .Week => 7u8,
+        .Month => 8u8,
+        .Year => 9u8,
+    }
+}
+
+/// Fixed nanosecond length of an invariant civil unit (`Nanosecond..=Week`).
+/// Fails for `Month` and `Year` because their length varies by calendar context.
+@inline
+pub fn Unit.invariant_nanos(u: Unit) -> i64 fails { Error } {
+    match u {
+        .Nanosecond => 1i64,
+        .Microsecond => NANOS_PER_MICRO,
+        .Millisecond => NANOS_PER_MILLI,
+        .Second => NANOS_PER_SEC,
+        .Minute => NANOS_PER_MIN,
+        .Hour => NANOS_PER_HOUR,
+        .Day => NANOS_PER_DAY,
+        .Week => NANOS_PER_WEEK,
+        .Month => fail .InvalidUnitConfig { kind: .CalendarUnitRequiresRelative },
+        .Year => fail .InvalidUnitConfig { kind: .CalendarUnitRequiresRelative },
+    }
+}
+
+/// A multi-unit signed temporal span preserving each individual component from years to nanoseconds.
+/// Invariant: all non-zero components share the same sign (all `>= 0` or all `<= 0`), per TC39 Temporal & Jiff.
+@derive(Copy, Eq, Hash)
+pub struct Span {
+    pub years: i16,
+    pub months: i32,
+    pub weeks: i32,
+    pub days: i32,
+    pub hours: i32,
+    pub minutes: i64,
+    pub seconds: i64,
+    pub milliseconds: i64,
+    pub microseconds: i64,
+    pub nanoseconds: i64,
+}
+
+/// Zero `Span` constant.
+pub const SPAN_ZERO: Span = Span {
+    years: 0i16,
+    months: 0i32,
+    weeks: 0i32,
+    days: 0i32,
+    hours: 0i32,
+    minutes: 0i64,
+    seconds: 0i64,
+    milliseconds: 0i64,
+    microseconds: 0i64,
+    nanoseconds: 0i64,
+}
+
+impl std.Default for Span {
+    @inline
+    fn default() -> Self {
+        SPAN_ZERO
+    }
+}
+
+/// Create a new zero `Span`.
+@inline
+pub fn Span.new() -> Span {
+    SPAN_ZERO
+}
+
+/// Internal fast constructor for a single-day-field span.
+@inline
+priv fn span_from_days_unchecked(days: i32) -> Span {
+    Span { days, ..SPAN_ZERO }
+}
+
+/// Normalize every component of `sp` to be non-negative (`neg = false`) or non-positive (`neg = true`).
+@inline
+priv fn span_align_sign(sp: Span, neg: bool) -> Span {
+    let cur_neg: bool = sp.is_negative()
+    if neg == cur_neg {
+        sp
+    } else {
+        sp.negate()
+    }
+}
+
+/// True iff every component of `sp` is zero.
+@inline
+pub fn Span.is_zero(sp: Span) -> bool {
+    sp.years == 0i16
+        && sp.months == 0i32
+        && sp.weeks == 0i32
+        && sp.days == 0i32
+        && sp.hours == 0i32
+        && sp.minutes == 0i64
+        && sp.seconds == 0i64
+        && sp.milliseconds == 0i64
+        && sp.microseconds == 0i64
+        && sp.nanoseconds == 0i64
+}
+
+/// True iff at least one component is strictly positive.
+@inline
+pub fn Span.is_positive(sp: Span) -> bool {
+    sp.years > 0i16
+        || sp.months > 0i32
+        || sp.weeks > 0i32
+        || sp.days > 0i32
+        || sp.hours > 0i32
+        || sp.minutes > 0i64
+        || sp.seconds > 0i64
+        || sp.milliseconds > 0i64
+        || sp.microseconds > 0i64
+        || sp.nanoseconds > 0i64
+}
+
+/// True iff at least one component is strictly negative.
+@inline
+pub fn Span.is_negative(sp: Span) -> bool {
+    sp.years < 0i16
+        || sp.months < 0i32
+        || sp.weeks < 0i32
+        || sp.days < 0i32
+        || sp.hours < 0i32
+        || sp.minutes < 0i64
+        || sp.seconds < 0i64
+        || sp.milliseconds < 0i64
+        || sp.microseconds < 0i64
+        || sp.nanoseconds < 0i64
+}
+
+/// Returns `-1`, `0`, or `1`.
+@inline
+pub fn Span.signum(sp: Span) -> i8 {
+    if sp.is_positive() {
+        1i8
+    } else if sp.is_negative() {
+        -1i8
+    } else {
+        0i8
+    }
+}
+
+/// True iff any calendar unit (`years`, `months`, `weeks`, `days`) is non-zero.
+@inline
+pub fn Span.has_calendar_units(sp: Span) -> bool {
+    sp.years != 0i16 || sp.months != 0i32 || sp.weeks != 0i32 || sp.days != 0i32
+}
+
+/// True iff any variable-length calendar unit (`years` or `months`) is non-zero.
+@inline
+pub fn Span.has_year_or_month_units(sp: Span) -> bool {
+    sp.years != 0i16 || sp.months != 0i32
+}
+
+/// True iff any time unit (`hours` .. `nanoseconds`) is non-zero.
+@inline
+pub fn Span.has_time_units(sp: Span) -> bool {
+    sp.hours != 0i32
+        || sp.minutes != 0i64
+        || sp.seconds != 0i64
+        || sp.milliseconds != 0i64
+        || sp.microseconds != 0i64
+        || sp.nanoseconds != 0i64
+}
+
+/// Infallible negation of every component (all `Span` bounds are symmetric `-MAX..=MAX`).
+@inline
+pub fn Span.negate(sp: Span) -> Span {
+    Span {
+        years: -sp.years,
+        months: -sp.months,
+        weeks: -sp.weeks,
+        days: -sp.days,
+        hours: -sp.hours,
+        minutes: -sp.minutes,
+        seconds: -sp.seconds,
+        milliseconds: -sp.milliseconds,
+        microseconds: -sp.microseconds,
+        nanoseconds: -sp.nanoseconds,
+    }
+}
+
+/// Non-negative magnitude of `sp`.
+@inline
+pub fn Span.abs(sp: Span) -> Span {
+    if sp.is_negative() { sp.negate() } else { sp }
+}
+
+/// Largest non-zero unit in `sp`, or `Unit.Nanosecond` if `sp` is zero.
+@inline
+pub fn Span.largest_unit(sp: Span) -> Unit {
+    if sp.years != 0i16 { return .Year }
+    if sp.months != 0i32 { return .Month }
+    if sp.weeks != 0i32 { return .Week }
+    if sp.days != 0i32 { return .Day }
+    if sp.hours != 0i32 { return .Hour }
+    if sp.minutes != 0i64 { return .Minute }
+    if sp.seconds != 0i64 { return .Second }
+    if sp.milliseconds != 0i64 { return .Millisecond }
+    if sp.microseconds != 0i64 { return .Microsecond }
+    .Nanosecond
+}
+
+/// Smallest non-zero unit in `sp`, or `Unit.Nanosecond` if `sp` is zero.
+@inline
+pub fn Span.smallest_unit(sp: Span) -> Unit {
+    if sp.nanoseconds != 0i64 { return .Nanosecond }
+    if sp.microseconds != 0i64 { return .Microsecond }
+    if sp.milliseconds != 0i64 { return .Millisecond }
+    if sp.seconds != 0i64 { return .Second }
+    if sp.minutes != 0i64 { return .Minute }
+    if sp.hours != 0i32 { return .Hour }
+    if sp.days != 0i32 { return .Day }
+    if sp.weeks != 0i32 { return .Week }
+    if sp.months != 0i32 { return .Month }
+    if sp.years != 0i16 { return .Year }
+    .Nanosecond
+}
+
+// --- Checked Span setters (zero-trap, enforces sign consistency & exact bounds) ---
+
+@inline
+pub fn Span.try_years(sp: Span, years: i16) -> Span fails { Error } {
+    if years < -SPAN_YEARS_MAX || years > SPAN_YEARS_MAX {
+        fail .OutOfRange { what: .SpanYears, value: years.to_i64() }
+    }
+    let aligned: Span = if years == 0i16 { sp } else { span_align_sign(sp, years < 0i16) }
+    Span { years, ..aligned }
+}
+
+@inline
+pub fn Span.try_months(sp: Span, months: i32) -> Span fails { Error } {
+    if months < -SPAN_MONTHS_MAX || months > SPAN_MONTHS_MAX {
+        fail .OutOfRange { what: .SpanMonths, value: months.to_i64() }
+    }
+    let aligned: Span = if months == 0i32 { sp } else { span_align_sign(sp, months < 0i32) }
+    Span { months, ..aligned }
+}
+
+@inline
+pub fn Span.try_weeks(sp: Span, weeks: i32) -> Span fails { Error } {
+    if weeks < -SPAN_WEEKS_MAX || weeks > SPAN_WEEKS_MAX {
+        fail .OutOfRange { what: .SpanWeeks, value: weeks.to_i64() }
+    }
+    let aligned: Span = if weeks == 0i32 { sp } else { span_align_sign(sp, weeks < 0i32) }
+    Span { weeks, ..aligned }
+}
+
+@inline
+pub fn Span.try_days(sp: Span, days: i32) -> Span fails { Error } {
+    if days < -SPAN_DAYS_MAX || days > SPAN_DAYS_MAX {
+        fail .OutOfRange { what: .SpanDays, value: days.to_i64() }
+    }
+    let aligned: Span = if days == 0i32 { sp } else { span_align_sign(sp, days < 0i32) }
+    Span { days, ..aligned }
+}
+
+@inline
+pub fn Span.try_hours(sp: Span, hours: i32) -> Span fails { Error } {
+    if hours < -SPAN_HOURS_MAX || hours > SPAN_HOURS_MAX {
+        fail .OutOfRange { what: .SpanHours, value: hours.to_i64() }
+    }
+    let aligned: Span = if hours == 0i32 { sp } else { span_align_sign(sp, hours < 0i32) }
+    Span { hours, ..aligned }
+}
+
+@inline
+pub fn Span.try_minutes(sp: Span, minutes: i64) -> Span fails { Error } {
+    if minutes < -SPAN_MINUTES_MAX || minutes > SPAN_MINUTES_MAX {
+        fail .OutOfRange { what: .SpanMinutes, value: minutes }
+    }
+    let aligned: Span = if minutes == 0i64 { sp } else { span_align_sign(sp, minutes < 0i64) }
+    Span { minutes, ..aligned }
+}
+
+@inline
+pub fn Span.try_seconds(sp: Span, seconds: i64) -> Span fails { Error } {
+    if seconds < -SPAN_SECONDS_MAX || seconds > SPAN_SECONDS_MAX {
+        fail .OutOfRange { what: .SpanSeconds, value: seconds }
+    }
+    let aligned: Span = if seconds == 0i64 { sp } else { span_align_sign(sp, seconds < 0i64) }
+    Span { seconds, ..aligned }
+}
+
+@inline
+pub fn Span.try_milliseconds(sp: Span, milliseconds: i64) -> Span fails { Error } {
+    if milliseconds < -SPAN_MILLIS_MAX || milliseconds > SPAN_MILLIS_MAX {
+        fail .OutOfRange { what: .SpanMillis, value: milliseconds }
+    }
+    let aligned: Span = if milliseconds == 0i64 { sp } else { span_align_sign(sp, milliseconds < 0i64) }
+    Span { milliseconds, ..aligned }
+}
+
+@inline
+pub fn Span.try_microseconds(sp: Span, microseconds: i64) -> Span fails { Error } {
+    if microseconds < -SPAN_MICROS_MAX || microseconds > SPAN_MICROS_MAX {
+        fail .OutOfRange { what: .SpanMicros, value: microseconds }
+    }
+    let aligned: Span = if microseconds == 0i64 { sp } else { span_align_sign(sp, microseconds < 0i64) }
+    Span { microseconds, ..aligned }
+}
+
+@inline
+pub fn Span.try_nanoseconds(sp: Span, nanoseconds: i64) -> Span fails { Error } {
+    if nanoseconds == std.i64.MIN {
+        fail .OutOfRange { what: .SpanNanos, value: nanoseconds }
+    }
+    let aligned: Span = if nanoseconds == 0i64 { sp } else { span_align_sign(sp, nanoseconds < 0i64) }
+    Span { nanoseconds, ..aligned }
+}
+
+// --- Fluent Span builders (matching Jiff's `Span.new().years(1).months(2).days(3).hours(4)`) ---
+
+@inline
+pub fn Span.years(sp: Span, years: i16) -> Span
+    requires years >= -SPAN_YEARS_MAX && years <= SPAN_YEARS_MAX
+{
+    let aligned: Span = if years == 0i16 { sp } else { span_align_sign(sp, years < 0i16) }
+    Span { years, ..aligned }
+}
+
+@inline
+pub fn Span.months(sp: Span, months: i32) -> Span
+    requires months >= -SPAN_MONTHS_MAX && months <= SPAN_MONTHS_MAX
+{
+    let aligned: Span = if months == 0i32 { sp } else { span_align_sign(sp, months < 0i32) }
+    Span { months, ..aligned }
+}
+
+@inline
+pub fn Span.weeks(sp: Span, weeks: i32) -> Span
+    requires weeks >= -SPAN_WEEKS_MAX && weeks <= SPAN_WEEKS_MAX
+{
+    let aligned: Span = if weeks == 0i32 { sp } else { span_align_sign(sp, weeks < 0i32) }
+    Span { weeks, ..aligned }
+}
+
+@inline
+pub fn Span.days(sp: Span, days: i32) -> Span
+    requires days >= -SPAN_DAYS_MAX && days <= SPAN_DAYS_MAX
+{
+    let aligned: Span = if days == 0i32 { sp } else { span_align_sign(sp, days < 0i32) }
+    Span { days, ..aligned }
+}
+
+@inline
+pub fn Span.hours(sp: Span, hours: i32) -> Span
+    requires hours >= -SPAN_HOURS_MAX && hours <= SPAN_HOURS_MAX
+{
+    let aligned: Span = if hours == 0i32 { sp } else { span_align_sign(sp, hours < 0i32) }
+    Span { hours, ..aligned }
+}
+
+@inline
+pub fn Span.minutes(sp: Span, minutes: i64) -> Span
+    requires minutes >= -SPAN_MINUTES_MAX && minutes <= SPAN_MINUTES_MAX
+{
+    let aligned: Span = if minutes == 0i64 { sp } else { span_align_sign(sp, minutes < 0i64) }
+    Span { minutes, ..aligned }
+}
+
+@inline
+pub fn Span.seconds(sp: Span, seconds: i64) -> Span
+    requires seconds >= -SPAN_SECONDS_MAX && seconds <= SPAN_SECONDS_MAX
+{
+    let aligned: Span = if seconds == 0i64 { sp } else { span_align_sign(sp, seconds < 0i64) }
+    Span { seconds, ..aligned }
+}
+
+@inline
+pub fn Span.milliseconds(sp: Span, milliseconds: i64) -> Span
+    requires milliseconds >= -SPAN_MILLIS_MAX && milliseconds <= SPAN_MILLIS_MAX
+{
+    let aligned: Span = if milliseconds == 0i64 { sp } else { span_align_sign(sp, milliseconds < 0i64) }
+    Span { milliseconds, ..aligned }
+}
+
+@inline
+pub fn Span.microseconds(sp: Span, microseconds: i64) -> Span
+    requires microseconds >= -SPAN_MICROS_MAX && microseconds <= SPAN_MICROS_MAX
+{
+    let aligned: Span = if microseconds == 0i64 { sp } else { span_align_sign(sp, microseconds < 0i64) }
+    Span { microseconds, ..aligned }
+}
+
+@inline
+pub fn Span.nanoseconds(sp: Span, nanoseconds: i64) -> Span
+    requires nanoseconds != std.i64.MIN
+{
+    let aligned: Span = if nanoseconds == 0i64 { sp } else { span_align_sign(sp, nanoseconds < 0i64) }
+    Span { nanoseconds, ..aligned }
+}
+
+/// Convert only the time units (`hours..=nanoseconds`) of `sp` into an exact `SignedDuration`.
+pub fn Span.time_only_duration(sp: Span) -> SignedDuration fails { Error } {
+    let acc: SignedDuration = SIGNED_DURATION_ZERO
+    if sp.hours != 0i32 {
+        acc = acc.checked_add(SignedDuration.from_hours(sp.hours.to_i64())?)?
+    }
+    if sp.minutes != 0i64 {
+        acc = acc.checked_add(SignedDuration.from_mins(sp.minutes)?)?
+    }
+    if sp.seconds != 0i64 {
+        acc = acc.checked_add(SignedDuration.from_secs(sp.seconds))?
+    }
+    if sp.milliseconds != 0i64 {
+        acc = acc.checked_add(SignedDuration.from_millis(sp.milliseconds))?
+    }
+    if sp.microseconds != 0i64 {
+        acc = acc.checked_add(SignedDuration.from_micros(sp.microseconds))?
+    }
+    if sp.nanoseconds != 0i64 {
+        acc = acc.checked_add(SignedDuration.from_nanos(sp.nanoseconds))?
+    }
+    acc
+}
+
+/// Convert a `Span` with no `years`/`months` into a `SignedDuration` (assuming 24-hour civil days).
+/// Fails if `sp` has non-zero `years` or `months`.
+pub fn Span.to_duration_invariant(sp: Span) -> SignedDuration fails { Error } {
+    if sp.has_year_or_month_units() {
+        fail .InvalidUnitConfig { kind: .CalendarUnitRequiresRelative }
+    }
+    let acc: SignedDuration = sp.time_only_duration()?
+    if sp.days != 0i32 {
+        let day_secs: i64 = sp.days.to_i64() * SECS_PER_DAY
+        acc = acc.checked_add(SignedDuration.from_secs(day_secs))?
+    }
+    if sp.weeks != 0i32 {
+        let week_secs: i64 = sp.weeks.to_i64() * SECS_PER_WEEK
+        acc = acc.checked_add(SignedDuration.from_secs(week_secs))?
+    }
+    acc
+}
+
+/// Convert any `Span` (including `years`/`months`) into a `SignedDuration` relative to a civil `DateTime`.
+pub fn Span.to_duration_relative(sp: Span, relative: DateTime) -> SignedDuration fails { Error } {
+    let end_dt: DateTime = relative.checked_add_span(sp)?
+    end_dt.to_epoch_duration().checked_sub(relative.to_epoch_duration())?
+}
+
+/// Decompose a `SignedDuration` into a balanced `Span` whose largest unit is `largest` (`Nanosecond..=Week`).
+priv fn span_from_invariant_duration(largest: Unit, dur: SignedDuration) -> Span fails { Error } {
+    if largest > .Week {
+        fail .InvalidUnitConfig { kind: .UnsupportedUnit }
+    }
+    if dur.is_zero() {
+        return SPAN_ZERO
+    }
+    if largest is .Nanosecond {
+        let ns: i64 = dur.as_nanos()?
+        return Span.new().try_nanoseconds(ns)?
+    }
+
+    let neg: bool = dur.is_negative()
+    let total_i128: I128 = i128_from_secs_nanos(dur.secs, dur.nanos)?
+    let rem: U128 = total_i128.mag
+    let sp: Span = SPAN_ZERO
+
+    if largest >= .Week {
+        let (w, r) = u128_div_rem(rem, u128_from_u64(NANOS_PER_WEEK.to_u64()))?
+        if w.hi != 0u64 || w.lo > SPAN_WEEKS_MAX.to_u64() {
+            fail .OutOfRange { what: .SpanWeeks, value: SPAN_WEEKS_MAX.to_i64() + 1i64 }
+        }
+        sp = Span { weeks: w.lo.to_i32(), ..sp }
+        rem = r
+    }
+    if largest >= .Day {
+        let (d, r) = u128_div_rem(rem, u128_from_u64(NANOS_PER_DAY.to_u64()))?
+        if d.hi != 0u64 || d.lo > SPAN_DAYS_MAX.to_u64() {
+            fail .OutOfRange { what: .SpanDays, value: SPAN_DAYS_MAX.to_i64() + 1i64 }
+        }
+        sp = Span { days: d.lo.to_i32(), ..sp }
+        rem = r
+    }
+    if largest >= .Hour {
+        let (h, r) = u128_div_rem(rem, u128_from_u64(NANOS_PER_HOUR.to_u64()))?
+        if h.hi != 0u64 || h.lo > SPAN_HOURS_MAX.to_u64() {
+            fail .OutOfRange { what: .SpanHours, value: SPAN_HOURS_MAX.to_i64() + 1i64 }
+        }
+        sp = Span { hours: h.lo.to_i32(), ..sp }
+        rem = r
+    }
+    if largest >= .Minute {
+        let (m, r) = u128_div_rem(rem, u128_from_u64(NANOS_PER_MIN.to_u64()))?
+        if m.hi != 0u64 || m.lo > SPAN_MINUTES_MAX.to_u64() {
+            fail .OutOfRange { what: .SpanMinutes, value: SPAN_MINUTES_MAX + 1i64 }
+        }
+        sp = Span { minutes: m.lo.to_i64(), ..sp }
+        rem = r
+    }
+    if largest >= .Second {
+        let (s, r) = u128_div_rem(rem, u128_from_u64(NANOS_PER_SEC.to_u64()))?
+        if s.hi != 0u64 || s.lo > SPAN_SECONDS_MAX.to_u64() {
+            fail .OutOfRange { what: .SpanSeconds, value: SPAN_SECONDS_MAX + 1i64 }
+        }
+        sp = Span { seconds: s.lo.to_i64(), ..sp }
+        rem = r
+    }
+    if largest >= .Millisecond {
+        let (ms, r) = u128_div_rem(rem, u128_from_u64(NANOS_PER_MILLI.to_u64()))?
+        if ms.hi != 0u64 || ms.lo > SPAN_MILLIS_MAX.to_u64() {
+            fail .OutOfRange { what: .SpanMillis, value: SPAN_MILLIS_MAX + 1i64 }
+        }
+        sp = Span { milliseconds: ms.lo.to_i64(), ..sp }
+        rem = r
+    }
+    if largest >= .Microsecond {
+        let (us, r) = u128_div_rem(rem, u128_from_u64(NANOS_PER_MICRO.to_u64()))?
+        if us.hi != 0u64 || us.lo > SPAN_MICROS_MAX.to_u64() {
+            fail .OutOfRange { what: .SpanMicros, value: SPAN_MICROS_MAX + 1i64 }
+        }
+        sp = Span { microseconds: us.lo.to_i64(), ..sp }
+        rem = r
+    }
+    if rem.hi != 0u64 || rem.lo > SPAN_NANOS_MAX.to_u64() {
+        fail .OutOfRange { what: .SpanNanos, value: SPAN_NANOS_MAX }
+    }
+    sp = Span { nanoseconds: rem.lo.to_i64(), ..sp }
+    if neg { sp.negate() } else { sp }
+}
+
+/// Add two spans. When either span has calendar units (`years`, `months`, `weeks`, `days`),
+/// pass `relative: .Some(dt)` to resolve calendar arithmetic relative to `dt`.
+pub fn Span.checked_add(a: Span, b: Span, relative: Option<DateTime>) -> Span fails { Error } {
+    if a.is_zero() {
+        return b
+    }
+    if b.is_zero() {
+        return a
+    }
+    let largest: Unit = if a.largest_unit() >= b.largest_unit() {
+        a.largest_unit()
+    } else {
+        b.largest_unit()
+    }
+    if relative is .Some(dt) {
+        let mid: DateTime = dt.checked_add_span(a)?
+        let end: DateTime = mid.checked_add_span(b)?
+        return dt.until(end, largest)?
+    }
+    if a.has_calendar_units() || b.has_calendar_units() {
+        fail .InvalidUnitConfig { kind: .CalendarUnitRequiresRelative }
+    }
+    let da: SignedDuration = a.time_only_duration()?
+    let db: SignedDuration = b.time_only_duration()?
+    let sum: SignedDuration = da.checked_add(db)?
+    span_from_invariant_duration(largest, sum)?
+}
+
+/// Subtract `b` from `a`.
+@inline
+pub fn Span.checked_sub(a: Span, b: Span, relative: Option<DateTime>) -> Span fails { Error } {
+    a.checked_add(b.negate(), relative)?
+}
+
+/// Compute total floating-point length of `sp` in units of `unit` (using `relative` for calendar units).
+pub fn Span.total(sp: Span, unit: Unit, relative: Option<DateTime>) -> f64 fails { Error } {
+    if sp.is_zero() {
+        return 0.0f64
+    }
+    if unit <= .Day && !sp.has_year_or_month_units() && relative is .None {
+        let dur: SignedDuration = sp.to_duration_invariant()?
+        let unit_ns: f64 = unit.invariant_nanos()?.to_f64()
+        let total_ns: f64 = dur.secs.to_f64() * 1_000_000_000.0f64 + dur.nanos.to_f64()
+        return total_ns / unit_ns
+    }
+    let .Some(rel) = relative else {
+        fail .InvalidUnitConfig { kind: .CalendarUnitRequiresRelative }
+    }
+    let end_dt: DateTime = rel.checked_add_span(sp)?
+    if unit <= .Week {
+        let dur: SignedDuration = end_dt.to_epoch_duration().checked_sub(rel.to_epoch_duration())?
+        let unit_ns: f64 = unit.invariant_nanos()?.to_f64()
+        let total_ns: f64 = dur.secs.to_f64() * 1_000_000_000.0f64 + dur.nanos.to_f64()
+        return total_ns / unit_ns
+    }
+    // Month or Year: compute exact integer whole units + fractional progress within the final unit.
+    let bal: Span = rel.until(end_dt, unit)?
+    let sign: i32 = if bal.is_negative() { -1i32 } else { 1i32 }
+    let whole: i64 = if unit is .Year { bal.years.to_i64() } else { bal.months.to_i64() }
+    let start_bound: DateTime = if unit is .Year {
+        rel.checked_add_span(Span.new().try_years(whole.to_i16())?)?
+    } else {
+        rel.checked_add_span(Span.new().try_months(whole.to_i32())?)?
+    }
+    let next_bound: DateTime = if unit is .Year {
+        rel.checked_add_span(Span.new().try_years((whole + sign.to_i64()).to_i16())?)?
+    } else {
+        rel.checked_add_span(Span.new().try_months((whole + sign.to_i64()).to_i32())?)?
+    }
+    let rem_dur: SignedDuration = end_dt.to_epoch_duration().checked_sub(start_bound.to_epoch_duration())?
+    let span_dur: SignedDuration = next_bound.to_epoch_duration().checked_sub(start_bound.to_epoch_duration())?
+    let rem_f: f64 = rem_dur.secs.to_f64() * 1_000_000_000.0f64 + rem_dur.nanos.to_f64()
+    let span_f: f64 = span_dur.secs.to_f64() * 1_000_000_000.0f64 + span_dur.nanos.to_f64()
+    if span_f == 0.0f64 {
+        whole.to_f64()
+    } else {
+        whole.to_f64() + (rem_f / span_f) * sign.to_f64()
+    }
+}

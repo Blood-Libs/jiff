@@ -1,0 +1,924 @@
+/// Civil (time-zone-unaware) calendar date, clock time, and combined datetime types:
+/// `Date`, `Time`, and `DateTime`, all compact `@derive(Copy, Eq, Ord, Hash)` value types.
+namespace jiff
+
+/// A civil date in the ISO 8601 proleptic Gregorian calendar (`-9999-01-01` .. `9999-12-31`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Date {
+    /// Proleptic Gregorian year (`-9999..=9999`; year `0` is 1 BCE).
+    pub year: i16,
+    /// Month of the year (`1..=12`).
+    pub month: i8,
+    /// Day of the month (`1..=days_in_month(year, month)`).
+    pub day: i8,
+}
+
+/// Minimum supported `Date` (`-9999-01-01`).
+pub const DATE_MIN: Date = Date { year: -9999i16, month: 1i8, day: 1i8 }
+/// Maximum supported `Date` (`9999-12-31`).
+pub const DATE_MAX: Date = Date { year: 9999i16, month: 12i8, day: 31i8 }
+/// Zero `Date` (`0000-01-01`).
+pub const DATE_ZERO: Date = Date { year: 0i16, month: 1i8, day: 1i8 }
+
+impl std.Default for Date {
+    @inline
+    fn default() -> Self {
+        DATE_ZERO
+    }
+}
+
+/// Construct a validated `Date`. Fails with `Error.OutOfRange` if any component is invalid.
+@inline
+pub fn Date.new(year: i16, month: i8, day: i8) -> Date fails { Error } {
+    if year < YEAR_MIN || year > YEAR_MAX {
+        fail .OutOfRange { what: .Year, value: year.to_i64() }
+    }
+    if month < 1i8 || month > 12i8 {
+        fail .OutOfRange { what: .Month, value: month.to_i64() }
+    }
+    let max_d: i8 = days_in_month(year, month)
+    if day < 1i8 || day > max_d {
+        fail .OutOfRange { what: .Day, value: day.to_i64() }
+    }
+    Date { year, month, day }
+}
+
+/// Construct a `Date`, clamping `day` down to the last valid day of `(year, month)` if `day > days_in_month`.
+@inline
+pub fn Date.new_constrain(year: i16, month: i8, day: i8) -> Date fails { Error } {
+    if year < YEAR_MIN || year > YEAR_MAX {
+        fail .OutOfRange { what: .Year, value: year.to_i64() }
+    }
+    if month < 1i8 || month > 12i8 {
+        fail .OutOfRange { what: .Month, value: month.to_i64() }
+    }
+    if day < 1i8 {
+        fail .OutOfRange { what: .Day, value: day.to_i64() }
+    }
+    let max_d: i8 = days_in_month(year, month)
+    let clamped: i8 = if day <= max_d { day } else { max_d }
+    Date { year, month, day: clamped }
+}
+
+/// Construct a `Date` from `(year, day_of_year)` where `day_of_year` is in `1..=365` (or `1..=366` in leap years).
+@inline
+pub fn Date.from_day_of_year(year: i16, doy: i16) -> Date fails { Error } {
+    if year < YEAR_MIN || year > YEAR_MAX {
+        fail .OutOfRange { what: .Year, value: year.to_i64() }
+    }
+    let max_doy: i16 = days_in_year(year)
+    if doy < 1i16 || doy > max_doy {
+        fail .OutOfRange { what: .DayOfYear, value: doy.to_i64() }
+    }
+    let jan1: i32 = date_to_epoch_days(year, 1i8, 1i8)
+    let (y, m, d) = epoch_days_to_ymd_unchecked(jan1 + (doy - 1i16).to_i32())
+    Date { year: y, month: m, day: d }
+}
+
+/// Construct a `Date` from `(year, day_of_year)` in `1..=365`, skipping February 29 in leap years.
+@inline
+pub fn Date.from_day_of_year_no_leap(year: i16, doy: i16) -> Date fails { Error } {
+    if year < YEAR_MIN || year > YEAR_MAX {
+        fail .OutOfRange { what: .Year, value: year.to_i64() }
+    }
+    if doy < 1i16 || doy > 365i16 {
+        fail .OutOfRange { what: .DayOfYearNoLeap, value: doy.to_i64() }
+    }
+    let adj: i16 = if doy >= 60i16 && is_leap_year(year) { doy + 1i16 } else { doy }
+    Date.from_day_of_year(year, adj)?
+}
+
+/// Construct a `Date` from signed Unix epoch days (`1970-01-01 == 0`).
+@inline
+pub fn Date.from_epoch_days(days: i32) -> Date fails { Error } {
+    epoch_days_to_date(days)?
+}
+
+/// Minimum supported `Date` (`-9999-01-01`).
+@inline
+pub fn Date.min_value() -> Date {
+    DATE_MIN
+}
+
+/// Maximum supported `Date` (`9999-12-31`).
+@inline
+pub fn Date.max_value() -> Date {
+    DATE_MAX
+}
+
+/// Convert `d` to signed Unix epoch days (`1970-01-01 == 0`) in O(1).
+@inline
+pub fn Date.to_epoch_days(d: Date) -> i32 {
+    date_to_epoch_days(d.year, d.month, d.day)
+}
+
+/// Weekday of `d` in O(1).
+@inline
+pub fn Date.weekday(d: Date) -> Weekday {
+    weekday_from_ymd(d.year, d.month, d.day)
+}
+
+/// 1-indexed ordinal day of the year (`1..=366`).
+@inline
+pub fn Date.day_of_year(d: Date) -> i16 {
+    day_of_year(d.year, d.month, d.day)
+}
+
+/// 1-indexed ordinal day of the year ignoring leap days (`1..=365`; returns `.None` on Feb 29).
+@inline
+pub fn Date.day_of_year_no_leap(d: Date) -> Option<i16> {
+    let doy: i16 = d.day_of_year()
+    if is_leap_year(d.year) {
+        if doy == 60i16 {
+            return .None
+        } else if doy > 60i16 {
+            return .Some(doy - 1i16)
+        }
+    }
+    .Some(doy)
+}
+
+/// Total days in `d`'s month (`28..=31`).
+@inline
+pub fn Date.days_in_month(d: Date) -> i8 {
+    days_in_month(d.year, d.month)
+}
+
+/// Total days in `d`'s year (`365` or `366`).
+@inline
+pub fn Date.days_in_year(d: Date) -> i16 {
+    days_in_year(d.year)
+}
+
+/// True iff `d.year` is a leap year.
+@inline
+pub fn Date.in_leap_year(d: Date) -> bool {
+    is_leap_year(d.year)
+}
+
+/// First day of `d`'s month.
+@inline
+pub fn Date.first_of_month(d: Date) -> Date {
+    Date { year: d.year, month: d.month, day: 1i8 }
+}
+
+/// Last day of `d`'s month.
+@inline
+pub fn Date.last_of_month(d: Date) -> Date {
+    Date { year: d.year, month: d.month, day: d.days_in_month() }
+}
+
+/// First day of `d`'s year (`YYYY-01-01`).
+@inline
+pub fn Date.first_of_year(d: Date) -> Date {
+    Date { year: d.year, month: 1i8, day: 1i8 }
+}
+
+/// Last day of `d`'s year (`YYYY-12-31`).
+@inline
+pub fn Date.last_of_year(d: Date) -> Date {
+    Date { year: d.year, month: 12i8, day: 31i8 }
+}
+
+/// Convert `d` into its ISO 8601 week date (`ISOWeekDate`).
+@inline
+pub fn Date.iso_week_date(d: Date) -> ISOWeekDate {
+    ISOWeekDate.from_date(d)
+}
+
+/// The day immediately following `d`.
+@inline
+pub fn Date.tomorrow(d: Date) -> Date fails { Error } {
+    if d.day < 28i8 || d.day < d.days_in_month() {
+        return Date { year: d.year, month: d.month, day: d.day + 1i8 }
+    }
+    if d.month == 12i8 {
+        if d.year == YEAR_MAX {
+            fail .OutOfRange { what: .Year, value: 10_000i64 }
+        }
+        return Date { year: d.year + 1i16, month: 1i8, day: 1i8 }
+    }
+    Date { year: d.year, month: d.month + 1i8, day: 1i8 }
+}
+
+/// The day immediately preceding `d`.
+@inline
+pub fn Date.yesterday(d: Date) -> Date fails { Error } {
+    if d.day > 1i8 {
+        return Date { year: d.year, month: d.month, day: d.day - 1i8 }
+    }
+    if d.month == 1i8 {
+        if d.year == YEAR_MIN {
+            fail .OutOfRange { what: .Year, value: -10_000i64 }
+        }
+        return Date { year: d.year - 1i16, month: 12i8, day: 31i8 }
+    }
+    let pm: i8 = d.month - 1i8
+    Date { year: d.year, month: pm, day: days_in_month(d.year, pm) }
+}
+
+/// Returns the `nth` occurrence of `wd` in `d`'s month (`nth in -5..=-1` or `1..=5`).
+pub fn Date.nth_weekday_of_month(d: Date, nth: i8, wd: Weekday) -> Date fails { Error } {
+    if nth == 0i8 || nth < -5i8 || nth > 5i8 {
+        fail .OutOfRange { what: .NthWeekdayOfMonth, value: nth.to_i64() }
+    }
+    if nth > 0i8 {
+        let first: Date = d.first_of_month()
+        let diff: i8 = wd.since(first.weekday())
+        let day: i8 = diff + 1i8 + (nth - 1i8) * 7i8
+        Date.new(d.year, d.month, day)?
+    } else {
+        let last: Date = d.last_of_month()
+        let diff: i8 = last.weekday().since(wd)
+        let day: i8 = last.day - diff - (-nth - 1i8) * 7i8
+        Date.new(d.year, d.month, day)?
+    }
+}
+
+/// Returns the `nth` occurrence of `wd` strictly after (`nth > 0`) or strictly before (`nth < 0`) `d`.
+pub fn Date.nth_weekday(d: Date, nth: i32, wd: Weekday) -> Date fails { Error } {
+    if nth == 0i32 {
+        fail .OutOfRange { what: .NthWeekday, value: 0i64 }
+    }
+    let cur_days: i64 = d.to_epoch_days().to_i64()
+    let cur_wd: Weekday = weekday_from_epoch_days(cur_days.to_i32())
+    let delta: i64 = if nth > 0i32 {
+        let diff: i64 = wd.since(cur_wd).to_i64()
+        let step: i64 = if diff == 0i64 { 7i64 } else { diff }
+        step + (nth.to_i64() - 1i64) * 7i64
+    } else {
+        let diff: i64 = cur_wd.since(wd).to_i64()
+        let step: i64 = if diff == 0i64 { 7i64 } else { diff }
+        -(step + (-nth.to_i64() - 1i64) * 7i64)
+    }
+    let target: i64 = cur_days + delta
+    if target < EPOCH_DAY_MIN.to_i64() || target > EPOCH_DAY_MAX.to_i64() {
+        fail .OutOfRange { what: .EpochDays, value: target }
+    }
+    epoch_days_to_date(target.to_i32())?
+}
+
+/// Combine `d` with clock time components into a `DateTime`.
+@inline
+pub fn Date.at(d: Date, hour: i8, minute: i8, second: i8, nanosecond: i32) -> DateTime fails { Error } {
+    let t: Time = Time.new(hour, minute, second, nanosecond)?
+    DateTime { date: d, time: t }
+}
+
+/// Combine `d` with an existing `Time` into a `DateTime`.
+@inline
+pub fn Date.to_datetime(d: Date, t: Time) -> DateTime {
+    DateTime { date: d, time: t }
+}
+
+/// Add signed `days` to `d`.
+@inline
+pub fn Date.checked_add_days(d: Date, days: i32) -> Date fails { Error } {
+    if days == 0i32 {
+        return d
+    }
+    if days == 1i32 {
+        return d.tomorrow()?
+    }
+    if days == -1i32 {
+        return d.yesterday()?
+    }
+    let next: i64 = d.to_epoch_days().to_i64() + days.to_i64()
+    if next < EPOCH_DAY_MIN.to_i64() || next > EPOCH_DAY_MAX.to_i64() {
+        fail .OutOfRange { what: .EpochDays, value: next }
+    }
+    let (y, m, day) = epoch_days_to_ymd_unchecked(next.to_i32())
+    Date { year: y, month: m, day }
+}
+
+/// Subtract signed `days` from `d`.
+@inline
+pub fn Date.checked_sub_days(d: Date, days: i32) -> Date fails { Error } {
+    let next: i64 = d.to_epoch_days().to_i64() - days.to_i64()
+    if next < EPOCH_DAY_MIN.to_i64() || next > EPOCH_DAY_MAX.to_i64() {
+        fail .OutOfRange { what: .EpochDays, value: next }
+    }
+    let (y, m, day) = epoch_days_to_ymd_unchecked(next.to_i32())
+    Date { year: y, month: m, day }
+}
+
+/// Exact signed number of days from `d` until `other` (`other - d`).
+@inline
+pub fn Date.until_days(d: Date, other: Date) -> i32 {
+    other.to_epoch_days() - d.to_epoch_days()
+}
+
+/// Exact signed number of days elapsed since `other` (`d - other`).
+@inline
+pub fn Date.since_days(d: Date, other: Date) -> i32 {
+    d.to_epoch_days() - other.to_epoch_days()
+}
+
+/// Add `months` to `month` (`1..=12`), returning `(new_month_1_to_12, year_carry)`.
+@inline
+priv fn month_add_overflowing(month: i8, span_months: i32) -> (i8, i32) {
+    let total: i32 = (month.to_i32() - 1i32) + span_months
+    let years: i32 = div_euclid_i32(total, 12i32)
+    let rem: i32 = rem_euclid_i32(total, 12i32) + 1i32
+    (rem.to_i8(), years)
+}
+
+/// Step `(year, month)` forward (`delta = 1`) or backward (`delta = -1`) by one month.
+@inline
+priv fn month_step_one(year: i16, month: i8, delta: i8) -> (i16, i8) fails { Error } {
+    let m: i8 = month + delta
+    if m < 1i8 {
+        if year == YEAR_MIN {
+            fail .OutOfRange { what: .Year, value: -10_000i64 }
+        }
+        (year - 1i16, m + 12i8)
+    } else if m > 12i8 {
+        if year == YEAR_MAX {
+            fail .OutOfRange { what: .Year, value: 10_000i64 }
+        }
+        (year + 1i16, m - 12i8)
+    } else {
+        (year, m)
+    }
+}
+
+/// Add a `Span` to `d` with Temporal/Jiff end-of-month clamping for year/month additions
+/// (e.g. `2024-01-31 + 1mo = 2024-02-29`, `2023-01-31 + 1mo = 2023-02-28`, `2024-02-29 + 1y = 2025-02-28`).
+@inline
+pub fn Date.checked_add_span(d: Date, span: Span) -> Date fails { Error } {
+    if span.is_zero() {
+        return d
+    }
+    if span.years == 0i16 && span.months == 0i32 && span.weeks == 0i32 && !span.has_time_units() {
+        return d.checked_add_days(span.days)?
+    }
+    let (new_month, carry_years) = month_add_overflowing(d.month, span.months)
+    let new_year_i64: i64 = d.year.to_i64() + carry_years.to_i64() + span.years.to_i64()
+    if new_year_i64 < YEAR_MIN.to_i64() || new_year_i64 > YEAR_MAX.to_i64() {
+        fail .OutOfRange { what: .Year, value: new_year_i64 }
+    }
+    let clamped: Date = Date.new_constrain(new_year_i64.to_i16(), new_month, d.day)?
+    let total_days: i64 = clamped.to_epoch_days().to_i64()
+        + span.weeks.to_i64() * 7i64
+        + span.days.to_i64()
+    if span.has_time_units() {
+        let time_dur: SignedDuration = span.time_only_duration()?
+        let time_days: i64 = time_dur.secs / SECS_PER_DAY
+        let with_time: i64 = total_days + time_days
+        if with_time < EPOCH_DAY_MIN.to_i64() || with_time > EPOCH_DAY_MAX.to_i64() {
+            fail .OutOfRange { what: .EpochDays, value: with_time }
+        }
+        let (y, m, day) = epoch_days_to_ymd_unchecked(with_time.to_i32())
+        return Date { year: y, month: m, day }
+    }
+    if total_days < EPOCH_DAY_MIN.to_i64() || total_days > EPOCH_DAY_MAX.to_i64() {
+        fail .OutOfRange { what: .EpochDays, value: total_days }
+    }
+    let (y, m, day) = epoch_days_to_ymd_unchecked(total_days.to_i32())
+    Date { year: y, month: m, day }
+}
+
+/// Subtract a `Span` from `d` (equivalent to `d.checked_add_span(span.negate())`).
+@inline
+pub fn Date.checked_sub_span(d: Date, span: Span) -> Date fails { Error } {
+    d.checked_add_span(span.negate())?
+}
+
+/// Add whole civil days contained in `dur` to `d`.
+@inline
+pub fn Date.checked_add_duration(d: Date, dur: SignedDuration) -> Date fails { Error } {
+    let days: i64 = dur.secs / SECS_PER_DAY
+    let next: i64 = d.to_epoch_days().to_i64() + days
+    if next < EPOCH_DAY_MIN.to_i64() || next > EPOCH_DAY_MAX.to_i64() {
+        fail .OutOfRange { what: .EpochDays, value: next }
+    }
+    let (y, m, day) = epoch_days_to_ymd_unchecked(next.to_i32())
+    Date { year: y, month: m, day }
+}
+
+/// Subtract whole civil days contained in `dur` from `d`.
+@inline
+pub fn Date.checked_sub_duration(d: Date, dur: SignedDuration) -> Date fails { Error } {
+    d.checked_add_duration(dur.checked_neg()?)?
+}
+
+/// Compute the balanced `Span` from `d` until `other` using `largest` (`Day`, `Week`, `Month`, or `Year`).
+pub fn Date.until(d: Date, other: Date, largest: Unit) -> Span fails { Error } {
+    if largest < .Day {
+        fail .InvalidUnitConfig { kind: .UnsupportedUnit }
+    }
+    if d == other {
+        return Span.new()
+    }
+    if largest <= .Week {
+        let diff_days: i32 = d.until_days(other)
+        if largest is .Week {
+            let weeks: i32 = diff_days / 7i32
+            let rem_days: i32 = diff_days % 7i32
+            return Span.new().try_weeks(weeks)?.try_days(rem_days)?
+        }
+        return Span.new().try_days(diff_days)?
+    }
+
+    let year1: i16 = d.year
+    let month1: i8 = d.month
+    let day1: i8 = d.day
+    let year2: i16 = other.year
+    let month2: i8 = other.month
+    let day2: i8 = other.day
+
+    let years: i32 = year2.to_i32() - year1.to_i32()
+    let months: i32 = month2.to_i32() - month1.to_i32()
+    let days: i32 = day2.to_i32() - day1.to_i32()
+
+    if years != 0i32 || months != 0i32 {
+        let sign: i8 = if years != 0i32 {
+            if years > 0i32 { 1i8 } else { -1i8 }
+        } else if months > 0i32 {
+            1i8
+        } else {
+            -1i8
+        }
+        let days_in_m2: i8 = other.days_in_month()
+        let day_correct: i32 = 0i32
+        let day_sign: i8 = if days > 0i32 { 1i8 } else if days < 0i32 { -1i8 } else { 0i8 }
+        if day_sign == -sign {
+            let (ny, nm) = month_step_one(year2, month2, -sign)?
+            year2 = ny
+            month2 = nm
+            years = year2.to_i32() - year1.to_i32()
+            months = month2.to_i32() - month1.to_i32()
+            let orig_days_in_m2: i8 = days_in_m2
+            days_in_m2 = days_in_month(year2, month2)
+            day_correct = if sign < 0i8 {
+                -(orig_days_in_m2.to_i32())
+            } else {
+                days_in_m2.to_i32()
+            }
+        }
+        let day0_trunc: i32 = if day1 <= days_in_m2 { day1.to_i32() } else { days_in_m2.to_i32() }
+        days = day2.to_i32() - day0_trunc + day_correct
+
+        if years != 0i32 {
+            months = month2.to_i32() - month1.to_i32()
+            let m_sign: i8 = if months > 0i32 { 1i8 } else if months < 0i32 { -1i8 } else { 0i8 }
+            if m_sign == -sign {
+                year2 = year2 - sign.to_i16()
+                years = year2.to_i32() - year1.to_i32()
+                months = (month2.to_i32() - month1.to_i32()) + sign.to_i32() * 12i32
+            }
+        }
+    }
+
+    if largest is .Month && years != 0i32 {
+        let total_months: i64 = months.to_i64() + years.to_i64() * 12i64
+        if total_months < -SPAN_MONTHS_MAX.to_i64() || total_months > SPAN_MONTHS_MAX.to_i64() {
+            fail .OutOfRange { what: .SpanMonths, value: total_months }
+        }
+        months = total_months.to_i32()
+        years = 0i32
+    }
+    Span.new().try_years(years.to_i16())?.try_months(months)?.try_days(days)?
+}
+
+/// Compute the balanced `Span` elapsed since `other` (`-(d.until(other, largest))`).
+@inline
+pub fn Date.since(d: Date, other: Date, largest: Unit) -> Span fails { Error } {
+    let sp: Span = d.until(other, largest)?
+    sp.negate()
+}
+
+/// Default difference from `d` until `other` in days (`largest = Unit.Day`).
+@inline
+pub fn Date.until_default(d: Date, other: Date) -> Span {
+    span_from_days_unchecked(d.until_days(other))
+}
+
+// --- Civil Time ---
+
+/// A civil wall-clock time with nanosecond precision (`00:00:00.000000000` .. `23:59:59.999999999`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Time {
+    /// Hour of day (`0..=23`).
+    pub hour: i8,
+    /// Minute of hour (`0..=59`).
+    pub minute: i8,
+    /// Second of minute (`0..=59`).
+    pub second: i8,
+    /// Subsecond nanosecond (`0..=999_999_999`).
+    pub nanosecond: i32,
+}
+
+/// Minimum supported `Time` (`00:00:00`).
+pub const TIME_MIN: Time = Time { hour: 0i8, minute: 0i8, second: 0i8, nanosecond: 0i32 }
+/// Maximum supported `Time` (`23:59:59.999999999`).
+pub const TIME_MAX: Time = Time { hour: 23i8, minute: 59i8, second: 59i8, nanosecond: 999_999_999i32 }
+
+impl std.Default for Time {
+    @inline
+    fn default() -> Self {
+        TIME_MIN
+    }
+}
+
+/// Construct a validated `Time`.
+@inline
+pub fn Time.new(hour: i8, minute: i8, second: i8, nanosecond: i32) -> Time fails { Error } {
+    if hour < 0i8 || hour > 23i8 {
+        fail .OutOfRange { what: .Hour, value: hour.to_i64() }
+    }
+    if minute < 0i8 || minute > 59i8 {
+        fail .OutOfRange { what: .Minute, value: minute.to_i64() }
+    }
+    if second < 0i8 || second > 59i8 {
+        fail .OutOfRange { what: .Second, value: second.to_i64() }
+    }
+    if nanosecond < 0i32 || nanosecond >= NANOS_PER_SEC_I32 {
+        fail .OutOfRange { what: .Nanosecond, value: nanosecond.to_i64() }
+    }
+    Time { hour, minute, second, nanosecond }
+}
+
+/// Midnight (`00:00:00`).
+@inline
+pub fn Time.midnight() -> Time {
+    TIME_MIN
+}
+
+/// Minimum supported `Time` (`00:00:00`).
+@inline
+pub fn Time.min_value() -> Time {
+    TIME_MIN
+}
+
+/// Maximum supported `Time` (`23:59:59.999999999`).
+@inline
+pub fn Time.max_value() -> Time {
+    TIME_MAX
+}
+
+/// Millisecond sub-component (`0..=999`).
+@inline
+pub fn Time.millisecond(t: Time) -> i16 {
+    (t.nanosecond / NANOS_PER_MILLI_I32).to_i16()
+}
+
+/// Microsecond sub-component within the millisecond (`0..=999`).
+@inline
+pub fn Time.microsecond(t: Time) -> i16 {
+    ((t.nanosecond / NANOS_PER_MICRO_I32) % 1_000i32).to_i16()
+}
+
+/// Nanosecond sub-component within the microsecond (`0..=999`).
+@inline
+pub fn Time.nanosecond_part(t: Time) -> i16 {
+    (t.nanosecond % 1_000i32).to_i16()
+}
+
+/// Full subsecond nanosecond component (`0..=999_999_999`).
+@inline
+pub fn Time.subsec_nanosecond(t: Time) -> i32 {
+    t.nanosecond
+}
+
+/// Whole seconds elapsed since midnight (`0..=86_399`).
+@inline
+pub fn Time.to_seconds_since_midnight(t: Time) -> i32 {
+    t.hour.to_i32() * 3_600i32 + t.minute.to_i32() * 60i32 + t.second.to_i32()
+}
+
+/// Total nanoseconds elapsed since midnight (`0..=86_399_999_999_999`).
+@inline
+pub fn Time.to_nanoseconds_since_midnight(t: Time) -> i64 {
+    t.to_seconds_since_midnight().to_i64() * NANOS_PER_SEC + t.nanosecond.to_i64()
+}
+
+/// Construct a `Time` from nanoseconds since midnight (`0..=86_399_999_999_999`).
+@inline
+pub fn Time.from_nanoseconds_since_midnight(ns: i64) -> Time fails { Error } {
+    if ns < 0i64 || ns >= NANOS_PER_DAY {
+        fail .OutOfRange { what: .Nanosecond, value: ns }
+    }
+    time_from_nanos_unchecked(ns)
+}
+
+/// Internal unchecked conversion from `0 <= ns < NANOS_PER_DAY` to `Time`.
+@inline
+priv fn time_from_nanos_unchecked(ns: i64) -> Time {
+    let total_secs: i64 = ns / NANOS_PER_SEC
+    let subsec: i32 = (ns % NANOS_PER_SEC).to_i32()
+    let hour: i8 = (total_secs / 3_600i64).to_i8()
+    let rem: i64 = total_secs % 3_600i64
+    let minute: i8 = (rem / 60i64).to_i8()
+    let second: i8 = (rem % 60i64).to_i8()
+    Time { hour, minute, second, nanosecond: subsec }
+}
+
+/// Add a `SignedDuration` to `t`, wrapping around midnight and returning `(new_time, day_carry)`.
+pub fn Time.overflowing_add_duration(t: Time, dur: SignedDuration) -> (Time, i64) fails { Error } {
+    // Decompose duration into whole days + sub-day nanoseconds so intermediate values stay small.
+    let dur_days: i64 = div_euclid_i64(dur.secs, SECS_PER_DAY)
+    let rem_secs: i64 = rem_euclid_i64(dur.secs, SECS_PER_DAY)
+    // Note: dur.nanos can be negative when dur.secs <= 0.
+    let sub_ns: i64 = rem_secs * NANOS_PER_SEC + dur.nanos.to_i64()
+    let combined: i64 = t.to_nanoseconds_since_midnight() + sub_ns
+    let extra_days: i64 = div_euclid_i64(combined, NANOS_PER_DAY)
+    let new_ns: i64 = rem_euclid_i64(combined, NANOS_PER_DAY)
+    let total_days: i64 = dur_days.checked_add(extra_days) catch { std.Overflow {} => fail .Overflow }
+    (time_from_nanos_unchecked(new_ns), total_days)
+}
+
+/// Add a `SignedDuration` to `t`, wrapping at 24:00:00.
+@inline
+pub fn Time.wrapping_add_duration(t: Time, dur: SignedDuration) -> Time fails { Error } {
+    let (res, _) = t.overflowing_add_duration(dur)?
+    res
+}
+
+/// Subtract a `SignedDuration` from `t`, wrapping at 00:00:00.
+@inline
+pub fn Time.wrapping_sub_duration(t: Time, dur: SignedDuration) -> Time fails { Error } {
+    t.wrapping_add_duration(dur.checked_neg()?)?
+}
+
+/// Add a time-only `Span` to `t`, wrapping at midnight (fails if `span` has calendar units).
+pub fn Time.wrapping_add_span(t: Time, span: Span) -> Time fails { Error } {
+    if span.has_calendar_units() {
+        fail .InvalidUnitConfig { kind: .CalendarUnitUnsupported }
+    }
+    let dur: SignedDuration = span.time_only_duration()?
+    t.wrapping_add_duration(dur)?
+}
+
+/// Subtract a time-only `Span` from `t`, wrapping at midnight.
+@inline
+pub fn Time.wrapping_sub_span(t: Time, span: Span) -> Time fails { Error } {
+    t.wrapping_add_span(span.negate())?
+}
+
+/// Signed nanosecond difference from `t` until `other` (`other - t`).
+@inline
+pub fn Time.until_nanoseconds(t: Time, other: Time) -> i64 {
+    other.to_nanoseconds_since_midnight() - t.to_nanoseconds_since_midnight()
+}
+
+/// Balanced `Span` from `t` until `other` with `largest` in `Nanosecond..=Hour`.
+pub fn Time.until(t: Time, other: Time, largest: Unit) -> Span fails { Error } {
+    if largest > .Hour {
+        fail .InvalidUnitConfig { kind: .UnsupportedUnit }
+    }
+    let diff: i64 = t.until_nanoseconds(other)
+    span_from_invariant_duration(largest, SignedDuration.from_nanos(diff))?
+}
+
+/// Balanced `Span` elapsed since `other` with `largest` in `Nanosecond..=Hour`.
+@inline
+pub fn Time.since(t: Time, other: Time, largest: Unit) -> Span fails { Error } {
+    let sp: Span = t.until(other, largest)?
+    sp.negate()
+}
+
+// --- Civil DateTime ---
+
+/// A civil date paired with a civil wall-clock time (`-9999-01-01T00:00:00` .. `9999-12-31T23:59:59.999999999`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct DateTime {
+    /// Civil date component.
+    pub date: Date,
+    /// Civil wall-clock time component.
+    pub time: Time,
+}
+
+/// Minimum supported `DateTime` (`-9999-01-01T00:00:00`).
+pub const DATETIME_MIN: DateTime = DateTime { date: DATE_MIN, time: TIME_MIN }
+/// Maximum supported `DateTime` (`9999-12-31T23:59:59.999999999`).
+pub const DATETIME_MAX: DateTime = DateTime { date: DATE_MAX, time: TIME_MAX }
+/// Zero `DateTime` (`0000-01-01T00:00:00`).
+pub const DATETIME_ZERO: DateTime = DateTime { date: DATE_ZERO, time: TIME_MIN }
+
+impl std.Default for DateTime {
+    @inline
+    fn default() -> Self {
+        DATETIME_ZERO
+    }
+}
+
+/// Construct a validated `DateTime` from individual components.
+@inline
+pub fn DateTime.new(
+    year: i16,
+    month: i8,
+    day: i8,
+    hour: i8,
+    minute: i8,
+    second: i8,
+    nanosecond: i32,
+) -> DateTime fails { Error } {
+    let date: Date = Date.new(year, month, day)?
+    let time: Time = Time.new(hour, minute, second, nanosecond)?
+    DateTime { date, time }
+}
+
+/// Construct a `DateTime` from already-valid `Date` and `Time`.
+@inline
+pub fn DateTime.from_parts(date: Date, time: Time) -> DateTime {
+    DateTime { date, time }
+}
+
+/// Minimum supported `DateTime`.
+@inline
+pub fn DateTime.min_value() -> DateTime {
+    DATETIME_MIN
+}
+
+/// Maximum supported `DateTime`.
+@inline
+pub fn DateTime.max_value() -> DateTime {
+    DATETIME_MAX
+}
+
+@inline
+pub fn DateTime.year(dt: DateTime) -> i16 {
+    dt.date.year
+}
+
+@inline
+pub fn DateTime.month(dt: DateTime) -> i8 {
+    dt.date.month
+}
+
+@inline
+pub fn DateTime.day(dt: DateTime) -> i8 {
+    dt.date.day
+}
+
+@inline
+pub fn DateTime.hour(dt: DateTime) -> i8 {
+    dt.time.hour
+}
+
+@inline
+pub fn DateTime.minute(dt: DateTime) -> i8 {
+    dt.time.minute
+}
+
+@inline
+pub fn DateTime.second(dt: DateTime) -> i8 {
+    dt.time.second
+}
+
+@inline
+pub fn DateTime.millisecond(dt: DateTime) -> i16 {
+    dt.time.millisecond()
+}
+
+@inline
+pub fn DateTime.microsecond(dt: DateTime) -> i16 {
+    dt.time.microsecond()
+}
+
+@inline
+pub fn DateTime.subsec_nanosecond(dt: DateTime) -> i32 {
+    dt.time.nanosecond
+}
+
+@inline
+pub fn DateTime.weekday(dt: DateTime) -> Weekday {
+    dt.date.weekday()
+}
+
+@inline
+pub fn DateTime.day_of_year(dt: DateTime) -> i16 {
+    dt.date.day_of_year()
+}
+
+@inline
+pub fn DateTime.iso_week_date(dt: DateTime) -> ISOWeekDate {
+    dt.date.iso_week_date()
+}
+
+/// Convert civil `DateTime` to an elapsed `SignedDuration` since `1970-01-01T00:00:00`.
+@inline
+pub fn DateTime.to_epoch_duration(dt: DateTime) -> SignedDuration {
+    let secs: i64 = dt.date.to_epoch_days().to_i64() * SECS_PER_DAY
+        + dt.time.to_seconds_since_midnight().to_i64()
+    duration_from_floor_secs_nanos(secs, dt.time.nanosecond)
+}
+
+/// Convert `dt` to a `Timestamp` by interpreting `dt` at UTC offset `offset`.
+@inline
+pub fn DateTime.to_timestamp(dt: DateTime, offset: Offset) -> Timestamp fails { Error } {
+    Timestamp.from_datetime(dt, offset)?
+}
+
+/// Add a `SignedDuration` to `dt`.
+pub fn DateTime.checked_add_duration(dt: DateTime, dur: SignedDuration) -> DateTime fails { Error } {
+    let (new_time, day_carry) = dt.time.overflowing_add_duration(dur)?
+    let target_days: i64 = dt.date.to_epoch_days().to_i64().checked_add(day_carry) catch {
+        std.Overflow {} => fail .Overflow,
+    }
+    if target_days < EPOCH_DAY_MIN.to_i64() || target_days > EPOCH_DAY_MAX.to_i64() {
+        fail .OutOfRange { what: .EpochDays, value: target_days }
+    }
+    let (y, m, day) = epoch_days_to_ymd_unchecked(target_days.to_i32())
+    DateTime { date: Date { year: y, month: m, day }, time: new_time }
+}
+
+/// Subtract a `SignedDuration` from `dt`.
+@inline
+pub fn DateTime.checked_sub_duration(dt: DateTime, dur: SignedDuration) -> DateTime fails { Error } {
+    dt.checked_add_duration(dur.checked_neg()?)?
+}
+
+/// Add a `Span` to `dt` (applies calendar years/months/weeks/days with clamping, then time with day carry).
+pub fn DateTime.checked_add_span(dt: DateTime, span: Span) -> DateTime fails { Error } {
+    if span.is_zero() {
+        return dt
+    }
+    let has_cal: bool = span.has_calendar_units()
+    let has_time: bool = span.has_time_units()
+    if has_cal && !has_time {
+        let new_date: Date = dt.date.checked_add_span(span)?
+        return DateTime { date: new_date, time: dt.time }
+    }
+    let time_dur: SignedDuration = span.time_only_duration()?
+    let (new_time, day_carry) = dt.time.overflowing_add_duration(time_dur)?
+    let base_date: Date = if has_cal {
+        let date_only: Span = Span {
+            years: span.years,
+            months: span.months,
+            weeks: span.weeks,
+            days: span.days,
+            hours: 0i32,
+            minutes: 0i64,
+            seconds: 0i64,
+            milliseconds: 0i64,
+            microseconds: 0i64,
+            nanoseconds: 0i64,
+        }
+        dt.date.checked_add_span(date_only)?
+    } else {
+        dt.date
+    }
+    let target_days: i64 = base_date.to_epoch_days().to_i64().checked_add(day_carry) catch {
+        std.Overflow {} => fail .Overflow,
+    }
+    if target_days < EPOCH_DAY_MIN.to_i64() || target_days > EPOCH_DAY_MAX.to_i64() {
+        fail .OutOfRange { what: .EpochDays, value: target_days }
+    }
+    let (y, m, day) = epoch_days_to_ymd_unchecked(target_days.to_i32())
+    DateTime { date: Date { year: y, month: m, day }, time: new_time }
+}
+
+/// Subtract a `Span` from `dt`.
+@inline
+pub fn DateTime.checked_sub_span(dt: DateTime, span: Span) -> DateTime fails { Error } {
+    dt.checked_add_span(span.negate())?
+}
+
+/// Compute the balanced `Span` from `dt` until `other` using `largest` (`Nanosecond..=Year`).
+pub fn DateTime.until(dt: DateTime, other: DateTime, largest: Unit) -> Span fails { Error } {
+    if dt == other {
+        return Span.new()
+    }
+    if largest <= .Day {
+        let diff: SignedDuration = other.to_epoch_duration().checked_sub(dt.to_epoch_duration())?
+        return span_from_invariant_duration(largest, diff)?
+    }
+
+    let d1: Date = dt.date
+    let d2: Date = other.date
+    let sign: i8 = if d2 > d1 { 1i8 } else if d2 < d1 { -1i8 } else { 0i8 }
+    let time_diff: i64 = dt.time.until_nanoseconds(other.time)
+    let td_sign: i8 = if time_diff > 0i64 { 1i8 } else if time_diff < 0i64 { -1i8 } else { 0i8 }
+    if sign != 0i8 && td_sign == -sign {
+        if sign > 0i8 {
+            d2 = d2.yesterday()?
+            time_diff += NANOS_PER_DAY
+        } else {
+            d2 = d2.tomorrow()?
+            time_diff -= NANOS_PER_DAY
+        }
+    }
+    let date_span: Span = d1.until(d2, largest)?
+    let time_span: Span = span_from_invariant_duration(.Hour, SignedDuration.from_nanos(time_diff))?
+    Span {
+        years: date_span.years,
+        months: date_span.months,
+        weeks: date_span.weeks,
+        days: date_span.days,
+        hours: time_span.hours,
+        minutes: time_span.minutes,
+        seconds: time_span.seconds,
+        milliseconds: time_span.milliseconds,
+        microseconds: time_span.microseconds,
+        nanoseconds: time_span.nanoseconds,
+    }
+}
+
+/// Compute the balanced `Span` elapsed since `other` (`-(dt.until(other, largest))`).
+@inline
+pub fn DateTime.since(dt: DateTime, other: DateTime, largest: Unit) -> Span fails { Error } {
+    let sp: Span = dt.until(other, largest)?
+    sp.negate()
+}

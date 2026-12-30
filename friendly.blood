@@ -1,0 +1,908 @@
+/// Jiff's human-readable "friendly" duration format parser & formatter:
+/// `"1y 2mo 3w 4d 5h 6m 7s 8ms 9us 10ns"`, `"2 hours, 30 minutes, 15 seconds ago"`,
+/// `"1 year 2 months"`, `"01:02:03.456"` (HMS), with `Designator` (`Compact`, `Short`, `Verbose`, `HumanTime`).
+/// Both `Span.parse_friendly_bytes` and `SignedDuration.parse_friendly_bytes` execute with zero heap allocations.
+namespace jiff
+
+/// Unit designator style for friendly duration formatting.
+@derive(Copy, Eq, Hash, Show)
+pub enum Designator {
+    /// Shortest labels: `y`, `mo`, `w`, `d`, `h`, `m`, `s`, `ms`, `µs` (or `us` with `ascii_micros`), `ns`.
+    Compact,
+    /// Abbreviated singular/plural labels: `yr`/`yrs`, `mo`/`mos`, `wk`/`wks`, `day`/`days`, `hr`/`hrs`, `min`/`mins`, `sec`/`secs`, `msec`/`msecs`, `µsec`/`µsecs`, `nsec`/`nsecs`.
+    Short,
+    /// Full English singular/plural words: `year`/`years`, `month`/`months`, `week`/`weeks`, `day`/`days`, `hour`/`hours`, `minute`/`minutes`, `second`/`seconds`, `millisecond`/`milliseconds`, `microsecond`/`microseconds`, `nanosecond`/`nanoseconds`.
+    Verbose,
+    /// `humantime`-compatible labels (`y`, `month`/`months`, `w`, `d`, `h`, `m`, `s`, `ms`, `us`, `ns`).
+    HumanTime,
+}
+
+/// Whitespace style between units and designators.
+@derive(Copy, Eq, Hash, Show)
+pub enum Spacing {
+    /// No whitespace (`1y2mo3d`).
+    None,
+    /// Space between units (`1y 2mo 3d`).
+    BetweenUnits,
+    /// Space between number and designator as well as between units (`1 year 2 months`).
+    BetweenUnitsAndDesignators,
+}
+
+/// Sign formatting style for friendly durations.
+@derive(Copy, Eq, Hash, Show)
+pub enum Direction {
+    /// Suffix `" ago"` when spaced and non-HMS, otherwise prefix `"-"` (Jiff default).
+    Auto,
+    /// Prefix `"-"` for negative durations.
+    Sign,
+    /// Always write prefix `"+"` or `"-"`.
+    ForceSign,
+    /// Suffix `" ago"` for negative durations.
+    Suffix,
+}
+
+/// Configuration for formatting `Span` and `SignedDuration` in the friendly format.
+@derive(Copy, Eq, Hash, Show)
+pub struct FriendlyPrinterOptions {
+    pub designator: Designator,
+    pub spacing: Spacing,
+    pub direction: Direction,
+    pub comma_after_designator: bool,
+    pub hours_minutes_seconds: bool,
+    pub ascii_micros: bool,
+}
+
+/// Create default `FriendlyPrinterOptions` (`Compact`, `BetweenUnits`, `Auto`).
+@inline
+pub fn FriendlyPrinterOptions.new() -> FriendlyPrinterOptions {
+    FriendlyPrinterOptions {
+        designator: .Compact,
+        spacing: .BetweenUnits,
+        direction: .Auto,
+        comma_after_designator: false,
+        hours_minutes_seconds: false,
+        ascii_micros: false,
+    }
+}
+
+@inline
+pub fn FriendlyPrinterOptions.designator(o: FriendlyPrinterOptions, d: Designator) -> FriendlyPrinterOptions {
+    FriendlyPrinterOptions { designator: d, ..o }
+}
+
+@inline
+pub fn FriendlyPrinterOptions.spacing(o: FriendlyPrinterOptions, s: Spacing) -> FriendlyPrinterOptions {
+    FriendlyPrinterOptions { spacing: s, ..o }
+}
+
+@inline
+pub fn FriendlyPrinterOptions.direction(o: FriendlyPrinterOptions, d: Direction) -> FriendlyPrinterOptions {
+    FriendlyPrinterOptions { direction: d, ..o }
+}
+
+@inline
+pub fn FriendlyPrinterOptions.comma_after_designator(o: FriendlyPrinterOptions, yes: bool) -> FriendlyPrinterOptions {
+    let sp: Spacing = if yes && o.spacing is .None { .BetweenUnits } else { o.spacing }
+    FriendlyPrinterOptions { comma_after_designator: yes, spacing: sp, ..o }
+}
+
+@inline
+pub fn FriendlyPrinterOptions.hours_minutes_seconds(o: FriendlyPrinterOptions, yes: bool) -> FriendlyPrinterOptions {
+    FriendlyPrinterOptions { hours_minutes_seconds: yes, ..o }
+}
+
+@inline
+pub fn FriendlyPrinterOptions.ascii_micros(o: FriendlyPrinterOptions, yes: bool) -> FriendlyPrinterOptions {
+    FriendlyPrinterOptions { ascii_micros: yes, ..o }
+}
+
+// --- Zero-allocation Friendly Unit Label Matcher ---
+
+/// Check if `buf[pos..]` starts with ASCII bytes `lit`.
+@inline
+priv fn starts_with_bytes(buf: [u8], pos: u64, lit: [u8]) -> bool {
+    let n: u64 = lit.len()
+    if pos + n > buf.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if buf[pos + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Match a UTF-8 `µ` (U+00B5 = `C2 B5`) or Greek `μ` (U+03BC = `CE BC`) followed by ASCII suffix `suf`.
+@inline
+priv fn starts_with_mu_suffix(buf: [u8], pos: u64, suf: [u8]) -> bool {
+    let n: u64 = suf.len()
+    if pos + 2u64 + n > buf.len() {
+        return false
+    }
+    let b0: u8 = buf[pos]
+    let b1: u8 = buf[pos + 1u64]
+    let is_mu: bool = (b0 == 0xc2u8 && b1 == 0xb5u8) || (b0 == 0xceu8 && b1 == 0xbcu8)
+    if !is_mu {
+        return false
+    }
+    for i in 0u64..n {
+        if buf[pos + 2u64 + i] != suf[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Match the longest Jiff friendly unit label at `buf[pos..]`. Returns `.Some((unit, byte_len))` or `.None`.
+/// Matches Jiff's exact label table in `fmt/friendly/parser_label.rs` (case-sensitive lowercase per Jiff, plus Greek `μ`).
+priv fn match_friendly_label(buf: [u8], pos: u64) -> Option<(Unit, u64)> {
+    if pos >= buf.len() {
+        return .None
+    }
+    let c: u8 = buf[pos]
+    if c == 109u8 {
+        // 'm': millisecond(s), microsecond(s), minute(s), month(s), milli(s), micro(s), msec(s), min(s), mo(s), ms, m
+        if starts_with_bytes(buf, pos, "milliseconds") { return .Some((.Millisecond, 12u64)) }
+        if starts_with_bytes(buf, pos, "microseconds") { return .Some((.Microsecond, 12u64)) }
+        if starts_with_bytes(buf, pos, "millisecond") { return .Some((.Millisecond, 11u64)) }
+        if starts_with_bytes(buf, pos, "microsecond") { return .Some((.Microsecond, 11u64)) }
+        if starts_with_bytes(buf, pos, "minutes") { return .Some((.Minute, 7u64)) }
+        if starts_with_bytes(buf, pos, "minute") { return .Some((.Minute, 6u64)) }
+        if starts_with_bytes(buf, pos, "months") { return .Some((.Month, 6u64)) }
+        if starts_with_bytes(buf, pos, "millis") { return .Some((.Millisecond, 6u64)) }
+        if starts_with_bytes(buf, pos, "micros") { return .Some((.Microsecond, 6u64)) }
+        if starts_with_bytes(buf, pos, "msecs") { return .Some((.Millisecond, 5u64)) }
+        if starts_with_bytes(buf, pos, "month") { return .Some((.Month, 5u64)) }
+        if starts_with_bytes(buf, pos, "milli") { return .Some((.Millisecond, 5u64)) }
+        if starts_with_bytes(buf, pos, "micro") { return .Some((.Microsecond, 5u64)) }
+        if starts_with_bytes(buf, pos, "msec") { return .Some((.Millisecond, 4u64)) }
+        if starts_with_bytes(buf, pos, "mins") { return .Some((.Minute, 4u64)) }
+        if starts_with_bytes(buf, pos, "mos") { return .Some((.Month, 3u64)) }
+        if starts_with_bytes(buf, pos, "min") { return .Some((.Minute, 3u64)) }
+        if starts_with_bytes(buf, pos, "ms") { return .Some((.Millisecond, 2u64)) }
+        if starts_with_bytes(buf, pos, "mo") { return .Some((.Month, 2u64)) }
+        return .Some((.Minute, 1u64))
+    }
+    if c == 110u8 {
+        // 'n': nanosecond(s), nsec(s), nano(s), ns
+        if starts_with_bytes(buf, pos, "nanoseconds") { return .Some((.Nanosecond, 11u64)) }
+        if starts_with_bytes(buf, pos, "nanosecond") { return .Some((.Nanosecond, 10u64)) }
+        if starts_with_bytes(buf, pos, "nsecs") { return .Some((.Nanosecond, 5u64)) }
+        if starts_with_bytes(buf, pos, "nanos") { return .Some((.Nanosecond, 5u64)) }
+        if starts_with_bytes(buf, pos, "nsec") { return .Some((.Nanosecond, 4u64)) }
+        if starts_with_bytes(buf, pos, "nano") { return .Some((.Nanosecond, 4u64)) }
+        if starts_with_bytes(buf, pos, "ns") { return .Some((.Nanosecond, 2u64)) }
+        return .None
+    }
+    if c == 115u8 {
+        // 's': second(s), sec(s), s
+        if starts_with_bytes(buf, pos, "seconds") { return .Some((.Second, 7u64)) }
+        if starts_with_bytes(buf, pos, "second") { return .Some((.Second, 6u64)) }
+        if starts_with_bytes(buf, pos, "secs") { return .Some((.Second, 4u64)) }
+        if starts_with_bytes(buf, pos, "sec") { return .Some((.Second, 3u64)) }
+        return .Some((.Second, 1u64))
+    }
+    if c == 104u8 {
+        // 'h': hour(s), hr(s), h
+        if starts_with_bytes(buf, pos, "hours") { return .Some((.Hour, 5u64)) }
+        if starts_with_bytes(buf, pos, "hour") { return .Some((.Hour, 4u64)) }
+        if starts_with_bytes(buf, pos, "hrs") { return .Some((.Hour, 3u64)) }
+        if starts_with_bytes(buf, pos, "hr") { return .Some((.Hour, 2u64)) }
+        return .Some((.Hour, 1u64))
+    }
+    if c == 100u8 {
+        // 'd': day(s), d
+        if starts_with_bytes(buf, pos, "days") { return .Some((.Day, 4u64)) }
+        if starts_with_bytes(buf, pos, "day") { return .Some((.Day, 3u64)) }
+        return .Some((.Day, 1u64))
+    }
+    if c == 119u8 {
+        // 'w': week(s), wk(s), w
+        if starts_with_bytes(buf, pos, "weeks") { return .Some((.Week, 5u64)) }
+        if starts_with_bytes(buf, pos, "week") { return .Some((.Week, 4u64)) }
+        if starts_with_bytes(buf, pos, "wks") { return .Some((.Week, 3u64)) }
+        if starts_with_bytes(buf, pos, "wk") { return .Some((.Week, 2u64)) }
+        return .Some((.Week, 1u64))
+    }
+    if c == 121u8 {
+        // 'y': year(s), yr(s), y
+        if starts_with_bytes(buf, pos, "years") { return .Some((.Year, 5u64)) }
+        if starts_with_bytes(buf, pos, "year") { return .Some((.Year, 4u64)) }
+        if starts_with_bytes(buf, pos, "yrs") { return .Some((.Year, 3u64)) }
+        if starts_with_bytes(buf, pos, "yr") { return .Some((.Year, 2u64)) }
+        return .Some((.Year, 1u64))
+    }
+    if c == 117u8 {
+        // 'u': usec(s), us
+        if starts_with_bytes(buf, pos, "usecs") { return .Some((.Microsecond, 5u64)) }
+        if starts_with_bytes(buf, pos, "usec") { return .Some((.Microsecond, 4u64)) }
+        if starts_with_bytes(buf, pos, "us") { return .Some((.Microsecond, 2u64)) }
+        return .None
+    }
+    if c == 0xc2u8 || c == 0xceu8 {
+        // 'µ' / 'μ': µsecs, µsec, µs
+        if starts_with_mu_suffix(buf, pos, "secs") { return .Some((.Microsecond, 6u64)) }
+        if starts_with_mu_suffix(buf, pos, "sec") { return .Some((.Microsecond, 5u64)) }
+        if starts_with_mu_suffix(buf, pos, "s") { return .Some((.Microsecond, 3u64)) }
+        return .None
+    }
+    .None
+}
+
+/// Skip ASCII spaces and tabs (`' '` or `'\t'`).
+@inline
+priv fn skip_hws(buf: [u8], pos: u64) -> u64 {
+    let p: u64 = pos
+    while p < buf.len() && (buf[p] == 32u8 || buf[p] == 9u8) {
+        p += 1u64
+    }
+    p
+}
+
+/// Check if a byte can continue an alphabetic unit identifier (prevents matching `"m"` inside `"monday"`).
+@inline
+priv fn is_label_boundary(buf: [u8], pos: u64) -> bool {
+    if pos >= buf.len() {
+        return true
+    }
+    let b: u8 = buf[pos]
+    !is_ascii_alpha(b) && b != 0xc2u8 && b != 0xceu8
+}
+
+/// Parse trailing `ago` suffix if present at `buf[pos..]` (after whitespace).
+/// Returns `(saw_ago, next_pos)`.
+priv fn try_parse_ago(buf: [u8], pos: u64, had_ws: bool) -> (bool, u64) {
+    if !had_ws {
+        return (false, pos)
+    }
+    if starts_with_bytes(buf, pos, "ago") && pos + 3u64 == buf.len() {
+        return (true, pos + 3u64)
+    }
+    (false, pos)
+}
+
+/// Zero-allocation parser for Jiff's friendly duration format into a `Span`.
+/// Supports `"1y 2mo 3w 4d 5h 6m 7s 8ms 9us 10ns"`, `"2 hours, 30 minutes, 15 seconds ago"`,
+/// `"1 year 2 months"`, `"01:02:03.456"`, `"1d 01:02:03.456 ago"`, commas, fractions, and UTF-8 `µs`.
+pub fn Span.parse_friendly_bytes(input: [u8]) -> Span fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let p: u64 = 0u64
+    let has_prefix_sign: bool = false
+    let neg: bool = false
+    if input[p] == 45u8 {
+        has_prefix_sign = true
+        neg = true
+        p += 1u64
+    } else if input[p] == 43u8 {
+        has_prefix_sign = true
+        p += 1u64
+    }
+    if p >= input.len() || !is_ascii_digit(input[p]) {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+
+    let sp: Span = SPAN_ZERO
+    let prev_rank: u8 = 255u8
+    let saw_fraction: bool = false
+    let saw_hms: bool = false
+    let any_unit: bool = false
+
+    while p < input.len() {
+        if saw_fraction || saw_hms {
+            fail .Parse { kind: .TrailingBytes, at: p }
+        }
+        let num_pos: u64 = p
+        let (val, p2) = parse_var_digits(input, p, 19u64)?
+
+        // Check for HMS clock form `HH:MM:SS[.frac]`.
+        if p2 < input.len() && input[p2] == 58u8 {
+            if prev_rank <= 5u8 {
+                fail .Parse { kind: .OutOfOrderUnit, at: num_pos }
+            }
+            let h_val: u64 = val
+            if h_val > SPAN_HOURS_MAX.to_u64() {
+                fail .Parse { kind: .DurationOverflow, at: num_pos }
+            }
+            let (m_val, pm) = parse_var_digits(input, p2 + 1u64, 19u64)?
+            if pm >= input.len() || input[pm] != 58u8 {
+                fail .Parse { kind: .InvalidDuration, at: pm }
+            }
+            let (s_val, ps) = parse_var_digits(input, pm + 1u64, 19u64)?
+            if m_val > SPAN_MINUTES_MAX.to_u64() || s_val > SPAN_SECONDS_MAX.to_u64() {
+                fail .Parse { kind: .DurationOverflow, at: p2 + 1u64 }
+            }
+            sp = sp.try_hours(h_val.to_i32())?.try_minutes(m_val.to_i64())?.try_seconds(s_val.to_i64())?
+            p = ps
+            if p < input.len() && (input[p] == 46u8 || input[p] == 44u8) {
+                let (fn_val, np) = parse_fraction_nanos(input, p + 1u64)?
+                sp = apply_fraction_to_span(sp, .Second, fn_val, p)?
+                p = np
+            }
+            saw_hms = true
+            any_unit = true
+            let after_ws: u64 = skip_hws(input, p)
+            let (is_ago, after_ago) = try_parse_ago(input, after_ws, after_ws > p)
+            if is_ago {
+                if has_prefix_sign {
+                    fail .Parse { kind: .ConflictingSign, at: after_ws }
+                }
+                neg = true
+                p = after_ago
+            } else if after_ws > p {
+                fail .Parse { kind: .TrailingBytes, at: p }
+            }
+            break
+        }
+
+        // Standard unit component: optional fraction + optional spaces + designator label.
+        let frac: i32 = 0i32
+        let has_frac: bool = false
+        let p3: u64 = p2
+        if p3 < input.len() && (input[p3] == 46u8 || input[p3] == 44u8) {
+            let (fn_val, np) = parse_fraction_nanos(input, p3 + 1u64)?
+            frac = fn_val
+            has_frac = true
+            p3 = np
+        }
+        let label_pos: u64 = skip_hws(input, p3)
+        let .Some((unit, label_len)) = match_friendly_label(input, label_pos) else {
+            fail .Parse { kind: .InvalidUnit, at: label_pos }
+        }
+        let after_label: u64 = label_pos + label_len
+        if !is_label_boundary(input, after_label) {
+            fail .Parse { kind: .InvalidUnit, at: label_pos }
+        }
+
+        let rank: u8 = unit.rank()
+        if rank == prev_rank {
+            fail .Parse { kind: .DuplicateUnit, at: label_pos }
+        }
+        if rank > prev_rank {
+            fail .Parse { kind: .OutOfOrderUnit, at: label_pos }
+        }
+        prev_rank = rank
+        any_unit = true
+
+        match unit {
+            .Year => {
+                if val > SPAN_YEARS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_years(val.to_i16())?
+            },
+            .Month => {
+                if val > SPAN_MONTHS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_months(val.to_i32())?
+            },
+            .Week => {
+                if val > SPAN_WEEKS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_weeks(val.to_i32())?
+            },
+            .Day => {
+                if val > SPAN_DAYS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_days(val.to_i32())?
+            },
+            .Hour => {
+                if val > SPAN_HOURS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_hours(val.to_i32())?
+            },
+            .Minute => {
+                if val > SPAN_MINUTES_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_minutes(val.to_i64())?
+            },
+            .Second => {
+                if val > SPAN_SECONDS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_seconds(val.to_i64())?
+            },
+            .Millisecond => {
+                if val > SPAN_MILLIS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_milliseconds(val.to_i64())?
+            },
+            .Microsecond => {
+                if val > SPAN_MICROS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_microseconds(val.to_i64())?
+            },
+            .Nanosecond => {
+                if val > SPAN_NANOS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                sp = sp.try_nanoseconds(val.to_i64())?
+            },
+        }
+        if has_frac {
+            if unit >= .Day || unit is .Nanosecond {
+                fail .Parse { kind: .FractionOnCalendarUnit, at: label_pos }
+            }
+            saw_fraction = true
+            sp = apply_fraction_to_span(sp, unit, frac, label_pos)?
+        }
+
+        // Advance past optional comma and whitespace; check for trailing `ago`.
+        p = after_label
+        if p >= input.len() {
+            break
+        }
+        let saw_comma: bool = false
+        if input[p] == 44u8 {
+            saw_comma = true
+            p += 1u64
+        }
+        let after_ws: u64 = skip_hws(input, p)
+        let had_ws: bool = after_ws > p
+        if saw_comma && after_ws >= input.len() {
+            fail .Parse { kind: .InvalidDuration, at: after_label }
+        }
+        if !saw_comma {
+            let (is_ago, after_ago) = try_parse_ago(input, after_ws, had_ws)
+            if is_ago {
+                if has_prefix_sign {
+                    fail .Parse { kind: .ConflictingSign, at: after_ws }
+                }
+                neg = true
+                p = after_ago
+                break
+            }
+        }
+        if after_ws >= input.len() {
+            fail .Parse { kind: .TrailingBytes, at: after_label }
+        }
+        p = after_ws
+        if !is_ascii_digit(input[p]) {
+            fail .Parse { kind: .InvalidDuration, at: p }
+        }
+    }
+
+    if !any_unit {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+    if neg { sp.negate() } else { sp }
+}
+
+/// Parse a friendly duration string into a `Span`.
+@inline
+pub fn Span.parse_friendly(input: str) -> Span fails { Error } {
+    Span.parse_friendly_bytes(input)?
+}
+
+/// Zero-allocation parser for Jiff's friendly duration format into a `SignedDuration`.
+/// Rejects calendar units (`y`, `mo`, `w`, `d`), matching Jiff semantics.
+pub fn SignedDuration.parse_friendly_bytes(input: [u8]) -> SignedDuration fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let p: u64 = 0u64
+    let has_prefix_sign: bool = false
+    let neg: bool = false
+    if input[p] == 45u8 {
+        has_prefix_sign = true
+        neg = true
+        p += 1u64
+    } else if input[p] == 43u8 {
+        has_prefix_sign = true
+        p += 1u64
+    }
+    if p >= input.len() || !is_ascii_digit(input[p]) {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+
+    let total_ns: U128 = u128_zero()
+    let prev_rank: u8 = 255u8
+    let saw_fraction: bool = false
+    let saw_hms: bool = false
+    let any_unit: bool = false
+
+    while p < input.len() {
+        if saw_fraction || saw_hms {
+            fail .Parse { kind: .TrailingBytes, at: p }
+        }
+        let num_pos: u64 = p
+        let (val, p2) = parse_var_digits(input, p, 20u64)?
+
+        if p2 < input.len() && input[p2] == 58u8 {
+            if any_unit {
+                fail .Parse { kind: .OutOfOrderUnit, at: num_pos }
+            }
+            let (m_val, pm) = parse_var_digits(input, p2 + 1u64, 20u64)?
+            if pm >= input.len() || input[pm] != 58u8 {
+                fail .Parse { kind: .InvalidDuration, at: pm }
+            }
+            let (s_val, ps) = parse_var_digits(input, pm + 1u64, 20u64)?
+            total_ns = u128_checked_add(total_ns, u64_mul_wide(val, NANOS_PER_HOUR.to_u64()))?
+            total_ns = u128_checked_add(total_ns, u64_mul_wide(m_val, NANOS_PER_MIN.to_u64()))?
+            total_ns = u128_checked_add(total_ns, u64_mul_wide(s_val, NANOS_PER_SEC.to_u64()))?
+            p = ps
+            if p < input.len() && (input[p] == 46u8 || input[p] == 44u8) {
+                let (fn_val, np) = parse_fraction_nanos(input, p + 1u64)?
+                total_ns = u128_checked_add(total_ns, u128_from_u64(fn_val.to_u64()))?
+                p = np
+            }
+            saw_hms = true
+            any_unit = true
+            let after_ws: u64 = skip_hws(input, p)
+            let (is_ago, after_ago) = try_parse_ago(input, after_ws, after_ws > p)
+            if is_ago {
+                if has_prefix_sign {
+                    fail .Parse { kind: .ConflictingSign, at: after_ws }
+                }
+                neg = true
+                p = after_ago
+            } else if after_ws > p {
+                fail .Parse { kind: .TrailingBytes, at: p }
+            }
+            break
+        }
+
+        let frac: i32 = 0i32
+        let has_frac: bool = false
+        let p3: u64 = p2
+        if p3 < input.len() && (input[p3] == 46u8 || input[p3] == 44u8) {
+            let (fn_val, np) = parse_fraction_nanos(input, p3 + 1u64)?
+            frac = fn_val
+            has_frac = true
+            p3 = np
+        }
+        let label_pos: u64 = skip_hws(input, p3)
+        let .Some((unit, label_len)) = match_friendly_label(input, label_pos) else {
+            fail .Parse { kind: .InvalidUnit, at: label_pos }
+        }
+        let after_label: u64 = label_pos + label_len
+        if !is_label_boundary(input, after_label) {
+            fail .Parse { kind: .InvalidUnit, at: label_pos }
+        }
+        if unit >= .Day {
+            fail .InvalidUnitConfig { kind: .CalendarUnitUnsupported }
+        }
+        let rank: u8 = unit.rank()
+        if rank == prev_rank {
+            fail .Parse { kind: .DuplicateUnit, at: label_pos }
+        }
+        if rank > prev_rank {
+            fail .Parse { kind: .OutOfOrderUnit, at: label_pos }
+        }
+        prev_rank = rank
+        any_unit = true
+
+        let unit_ns: u64 = unit.invariant_nanos()?.to_u64()
+        total_ns = u128_checked_add(total_ns, u64_mul_wide(val, unit_ns))?
+        if has_frac {
+            saw_fraction = true
+            let frac_ns: u64 = match unit {
+                .Hour => frac.to_u64() * SECS_PER_HOUR.to_u64(),
+                .Minute => frac.to_u64() * SECS_PER_MIN.to_u64(),
+                .Second => frac.to_u64(),
+                .Millisecond => frac.to_u64() / 1_000u64,
+                .Microsecond => frac.to_u64() / 1_000_000u64,
+                _ => fail .Parse { kind: .FractionOnCalendarUnit, at: label_pos },
+            }
+            total_ns = u128_checked_add(total_ns, u128_from_u64(frac_ns))?
+        }
+
+        p = after_label
+        if p >= input.len() {
+            break
+        }
+        let saw_comma: bool = false
+        if input[p] == 44u8 {
+            saw_comma = true
+            p += 1u64
+        }
+        let after_ws: u64 = skip_hws(input, p)
+        let had_ws: bool = after_ws > p
+        if saw_comma && after_ws >= input.len() {
+            fail .Parse { kind: .InvalidDuration, at: after_label }
+        }
+        if !saw_comma {
+            let (is_ago, after_ago) = try_parse_ago(input, after_ws, had_ws)
+            if is_ago {
+                if has_prefix_sign {
+                    fail .Parse { kind: .ConflictingSign, at: after_ws }
+                }
+                neg = true
+                p = after_ago
+                break
+            }
+        }
+        if after_ws >= input.len() {
+            fail .Parse { kind: .TrailingBytes, at: after_label }
+        }
+        p = after_ws
+        if !is_ascii_digit(input[p]) {
+            fail .Parse { kind: .InvalidDuration, at: p }
+        }
+    }
+
+    if !any_unit {
+        fail .Parse { kind: .InvalidDuration, at: p }
+    }
+    let (secs, nanos) = i128_to_secs_nanos(i128_from_parts(neg, total_ns))?
+    SignedDuration { secs, nanos }
+}
+
+/// Parse a friendly duration string into a `SignedDuration`.
+@inline
+pub fn SignedDuration.parse_friendly(input: str) -> SignedDuration fails { Error } {
+    SignedDuration.parse_friendly_bytes(input)?
+}
+
+/// Auto-detecting parser accepting BOTH ISO 8601 (`P...`) and Friendly (`1y 2mo`) formats for `Span`.
+pub fn Span.parse_bytes(input: [u8]) -> Span fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let p: u64 = if input[0] == 43u8 || input[0] == 45u8 { 1u64 } else { 0u64 }
+    if p < input.len() && (input[p] == 80u8 || input[p] == 112u8) {
+        return Span.parse_iso_bytes(input)?
+    }
+    Span.parse_friendly_bytes(input)?
+}
+
+/// Auto-detecting parser accepting BOTH ISO 8601 and Friendly formats for `Span`.
+@inline
+pub fn Span.parse(input: str) -> Span fails { Error } {
+    Span.parse_bytes(input)?
+}
+
+/// Auto-detecting parser accepting BOTH ISO 8601 (`PT...`) and Friendly (`2h 30m`) formats for `SignedDuration`.
+pub fn SignedDuration.parse_bytes(input: [u8]) -> SignedDuration fails { Error } {
+    if input.len() == 0u64 {
+        fail .Parse { kind: .Empty, at: 0u64 }
+    }
+    let p: u64 = if input[0] == 43u8 || input[0] == 45u8 { 1u64 } else { 0u64 }
+    if p < input.len() && (input[p] == 80u8 || input[p] == 112u8) {
+        return SignedDuration.parse_iso_bytes(input)?
+    }
+    SignedDuration.parse_friendly_bytes(input)?
+}
+
+/// Auto-detecting parser accepting BOTH ISO 8601 and Friendly formats for `SignedDuration`.
+@inline
+pub fn SignedDuration.parse(input: str) -> SignedDuration fails { Error } {
+    SignedDuration.parse_bytes(input)?
+}
+
+// --- Friendly Duration Formatter ---
+
+/// Return the designator label for `unit` given `(style, plural, ascii_micros)`.
+priv fn friendly_label(style: Designator, unit: Unit, plural: bool, ascii_micros: bool) -> str {
+    match style {
+        .Compact => match unit {
+            .Year => "y",
+            .Month => "mo",
+            .Week => "w",
+            .Day => "d",
+            .Hour => "h",
+            .Minute => "m",
+            .Second => "s",
+            .Millisecond => "ms",
+            .Microsecond => if ascii_micros { "us" } else { "µs" },
+            .Nanosecond => "ns",
+        },
+        .Short => match unit {
+            .Year => if plural { "yrs" } else { "yr" },
+            .Month => if plural { "mos" } else { "mo" },
+            .Week => if plural { "wks" } else { "wk" },
+            .Day => if plural { "days" } else { "day" },
+            .Hour => if plural { "hrs" } else { "hr" },
+            .Minute => if plural { "mins" } else { "min" },
+            .Second => if plural { "secs" } else { "sec" },
+            .Millisecond => if plural { "msecs" } else { "msec" },
+            .Microsecond => if ascii_micros {
+                if plural { "usecs" } else { "usec" }
+            } else {
+                if plural { "µsecs" } else { "µsec" }
+            },
+            .Nanosecond => if plural { "nsecs" } else { "nsec" },
+        },
+        .Verbose => match unit {
+            .Year => if plural { "years" } else { "year" },
+            .Month => if plural { "months" } else { "month" },
+            .Week => if plural { "weeks" } else { "week" },
+            .Day => if plural { "days" } else { "day" },
+            .Hour => if plural { "hours" } else { "hour" },
+            .Minute => if plural { "minutes" } else { "minute" },
+            .Second => if plural { "seconds" } else { "second" },
+            .Millisecond => if plural { "milliseconds" } else { "millisecond" },
+            .Microsecond => if plural { "microseconds" } else { "microsecond" },
+            .Nanosecond => if plural { "nanoseconds" } else { "nanosecond" },
+        },
+        .HumanTime => match unit {
+            .Year => "y",
+            .Month => if plural { "months" } else { "month" },
+            .Week => "w",
+            .Day => "d",
+            .Hour => "h",
+            .Minute => "m",
+            .Second => "s",
+            .Millisecond => "ms",
+            .Microsecond => "us",
+            .Nanosecond => "ns",
+        },
+    }
+}
+
+/// Append one friendly `(val, unit)` component to `b`, updating `written` separator flag.
+priv fn push_friendly_unit(
+    mut b: std.text.Builder,
+    val: u64,
+    unit: Unit,
+    opts: FriendlyPrinterOptions,
+    written: bool,
+) -> bool {
+    if val == 0u64 {
+        return written
+    }
+    if written {
+        if opts.comma_after_designator {
+            b.push_byte(44u8)
+        }
+        if !(opts.spacing is .None) {
+            b.push_byte(32u8)
+        }
+    }
+    b.push_u64(val)
+    if opts.spacing is .BetweenUnitsAndDesignators {
+        b.push_byte(32u8)
+    }
+    b.push_str(friendly_label(opts.designator, unit, val != 1u64, opts.ascii_micros))
+    true
+}
+
+/// Resolve whether to emit a prefix sign (`-`/`+`) or trailing `" ago"` suffix.
+priv fn resolve_friendly_direction(
+    opts: FriendlyPrinterOptions,
+    neg: bool,
+    hms_only: bool,
+) -> (bool, bool, bool) {
+    // Returns `(write_minus, write_plus, write_ago)`.
+    match opts.direction {
+        .Auto => {
+            if !neg {
+                (false, false, false)
+            } else if opts.spacing is .None || hms_only {
+                (true, false, false)
+            } else {
+                (false, false, true)
+            }
+        },
+        .Sign => (neg, false, false),
+        .ForceSign => (neg, !neg, false),
+        .Suffix => {
+            if !neg {
+                (false, false, false)
+            } else if hms_only {
+                (true, false, false)
+            } else {
+                (false, false, true)
+            }
+        },
+    }
+}
+
+/// Format `sp` in Jiff's friendly format with custom `FriendlyPrinterOptions`.
+pub fn Span.to_friendly_with(sp: Span, opts: FriendlyPrinterOptions) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    if sp.is_zero() {
+        if opts.hours_minutes_seconds {
+            if opts.direction is .ForceSign { b.push_byte(43u8) }
+            b.push_str("00:00:00")
+            return b.finish()
+        }
+        if opts.direction is .ForceSign { b.push_byte(43u8) }
+        b.push_byte(48u8)
+        if opts.spacing is .BetweenUnitsAndDesignators { b.push_byte(32u8) }
+        b.push_str(friendly_label(opts.designator, .Second, true, opts.ascii_micros))
+        return b.finish()
+    }
+
+    let neg: bool = sp.is_negative()
+    let a: Span = sp.abs()
+    let hms_only: bool = opts.hours_minutes_seconds && !a.has_calendar_units()
+    let (w_minus, w_plus, w_ago) = resolve_friendly_direction(opts, neg, hms_only)
+    if w_minus { b.push_byte(45u8) }
+    if w_plus { b.push_byte(43u8) }
+
+    let written: bool = false
+    written = push_friendly_unit(mut b, a.years.to_u64(), .Year, opts, written)
+    written = push_friendly_unit(mut b, a.months.to_u64(), .Month, opts, written)
+    written = push_friendly_unit(mut b, a.weeks.to_u64(), .Week, opts, written)
+    written = push_friendly_unit(mut b, a.days.to_u64(), .Day, opts, written)
+
+    if opts.hours_minutes_seconds {
+        if a.has_time_units() || !written {
+            if written {
+                if opts.comma_after_designator { b.push_byte(44u8) }
+                b.push_byte(32u8)
+            }
+            let time_dur: SignedDuration = a.time_only_duration() ?? SIGNED_DURATION_ZERO
+            let mag_s: u64 = i64_unsigned_abs(time_dur.secs)
+            let hh: u64 = mag_s / 3_600u64
+            let mm: u64 = (mag_s % 3_600u64) / 60u64
+            let ss: u64 = mag_s % 60u64
+            push_padded_u64(mut b, hh, 2u64, 48u8)
+            b.push_byte(58u8)
+            push_padded_u64(mut b, mm, 2u64, 48u8)
+            b.push_byte(58u8)
+            push_padded_u64(mut b, ss, 2u64, 48u8)
+            push_iso_fraction(mut b, time_dur.nanos)
+        }
+    } else {
+        written = push_friendly_unit(mut b, a.hours.to_u64(), .Hour, opts, written)
+        written = push_friendly_unit(mut b, a.minutes.to_u64(), .Minute, opts, written)
+        written = push_friendly_unit(mut b, a.seconds.to_u64(), .Second, opts, written)
+        written = push_friendly_unit(mut b, a.milliseconds.to_u64(), .Millisecond, opts, written)
+        written = push_friendly_unit(mut b, a.microseconds.to_u64(), .Microsecond, opts, written)
+        let _ = push_friendly_unit(mut b, a.nanoseconds.to_u64(), .Nanosecond, opts, written)
+    }
+
+    if w_ago {
+        b.push_str(" ago")
+    }
+    b.finish()
+}
+
+/// Format `sp` in Jiff's default compact friendly format (`"1y 2mo 3d 4h 5m"`, `"10s ago"`).
+@inline
+pub fn Span.to_friendly_string(sp: Span) -> str {
+    sp.to_friendly_with(FriendlyPrinterOptions.new())
+}
+
+/// Format `d` in Jiff's friendly format with custom `FriendlyPrinterOptions`.
+pub fn SignedDuration.to_friendly_with(d: SignedDuration, opts: FriendlyPrinterOptions) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    if d.is_zero() {
+        if opts.hours_minutes_seconds {
+            if opts.direction is .ForceSign { b.push_byte(43u8) }
+            b.push_str("00:00:00")
+            return b.finish()
+        }
+        if opts.direction is .ForceSign { b.push_byte(43u8) }
+        b.push_byte(48u8)
+        if opts.spacing is .BetweenUnitsAndDesignators { b.push_byte(32u8) }
+        b.push_str(friendly_label(opts.designator, .Second, true, opts.ascii_micros))
+        return b.finish()
+    }
+
+    let neg: bool = d.is_negative()
+    let mag_secs: u64 = i64_unsigned_abs(d.secs)
+    let mag_nanos: u64 = (if d.nanos < 0i32 { -d.nanos } else { d.nanos }).to_u64()
+    let (w_minus, w_plus, w_ago) = resolve_friendly_direction(opts, neg, opts.hours_minutes_seconds)
+    if w_minus { b.push_byte(45u8) }
+    if w_plus { b.push_byte(43u8) }
+
+    let hours: u64 = mag_secs / 3_600u64
+    let rem_h: u64 = mag_secs % 3_600u64
+    let mins: u64 = rem_h / 60u64
+    let secs: u64 = rem_h % 60u64
+
+    if opts.hours_minutes_seconds {
+        push_padded_u64(mut b, hours, 2u64, 48u8)
+        b.push_byte(58u8)
+        push_padded_u64(mut b, mins, 2u64, 48u8)
+        b.push_byte(58u8)
+        push_padded_u64(mut b, secs, 2u64, 48u8)
+        push_iso_fraction(mut b, mag_nanos.to_i32())
+    } else {
+        let ms: u64 = mag_nanos / 1_000_000u64
+        let rem_ms: u64 = mag_nanos % 1_000_000u64
+        let us: u64 = rem_ms / 1_000u64
+        let ns: u64 = rem_ms % 1_000u64
+
+        let written: bool = false
+        written = push_friendly_unit(mut b, hours, .Hour, opts, written)
+        written = push_friendly_unit(mut b, mins, .Minute, opts, written)
+        written = push_friendly_unit(mut b, secs, .Second, opts, written)
+        written = push_friendly_unit(mut b, ms, .Millisecond, opts, written)
+        written = push_friendly_unit(mut b, us, .Microsecond, opts, written)
+        let _ = push_friendly_unit(mut b, ns, .Nanosecond, opts, written)
+    }
+
+    if w_ago {
+        b.push_str(" ago")
+    }
+    b.finish()
+}
+
+/// Format `d` in Jiff's default compact friendly format (`"2h 30m 123ms 456µs 789ns"`).
+@inline
+pub fn SignedDuration.to_friendly_string(d: SignedDuration) -> str {
+    d.to_friendly_with(FriendlyPrinterOptions.new())
+}
