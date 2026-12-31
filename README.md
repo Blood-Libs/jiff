@@ -1,5 +1,9 @@
 # `jiff` for Blood (`Blood-Libs/jiff`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/jiff@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) high-precision datetime, calendar, span, rounding, and temporal
 parsing/formatting library inspired by [`BurntSushi/jiff`](https://github.com/BurntSushi/jiff).
 
@@ -15,7 +19,7 @@ parsing/formatting library inspired by [`BurntSushi/jiff`](https://github.com/Bu
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/jiff@v0.1.0
+blood pkg add github:Blood-Libs/jiff@v0.2.0
 ```
 
 ## Quick Start
@@ -108,6 +112,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`73322360321479959`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 62-jiff Benchmark Workload (RFC 3339/9557 Timestamp Round + Civil Date Arithmetic & ISOWeekDate + ISO 8601 & Friendly Span Round-Trip + RFC 2822 Parse)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.067 ms/call | 0.092 ms/call | **Blood 1.37× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1600 KiB | 2240 KiB | -29% |
+| **Native ELF binary** (stripped release) | 195.2 KiB | 572.9 KiB | -66% |
+| **Release build time** (cold) | 1.8s | 5.9s | 3.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.091 ms/call | 0.166 ms/call | **Blood 1.83× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 64.7 KiB / **23.2 KiB** | 264.4 KiB / 84.8 KiB | -73% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 45.4 KiB / **20.0 KiB** | 218.3 KiB / 80.1 KiB | -75% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0` (1.02s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.37× faster natively** (`0.067 ms` vs `0.092 ms`) and **Blood is 1.83× faster in WASM32** (-75% `Oz` gz), with `0 unsafe`, `caps: []`, -66% native ELF, and -29% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
