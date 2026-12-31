@@ -3,66 +3,197 @@
 /// and `ParsedIxdtf`.
 namespace jiff
 
-// --- Low-level zero-allocation ASCII byte helpers ---
+// --- Low-level zero-allocation ASCII byte helpers & lookup tables ---
 
-@inline
+/// Two-digit ASCII table `"000102...99"` for branchless 2-digit formatting without division.
+priv const DIGITS2: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+/// Powers of 10 for division-free fractional nanosecond scaling (`POW10_I32[9 - digits]`).
+priv const POW10_I32: [i32; 10] = [
+    1i32, 10i32, 100i32, 1_000i32, 10_000i32,
+    100_000i32, 1_000_000i32, 10_000_000i32, 100_000_000i32, 1_000_000_000i32,
+]
+
+/// 256-byte character class bitmask for RFC 9557 IXDTF annotation scanning:
+/// bit 0 (1): tz_lead, bit 1 (2): tz_char, bit 2 (4): akey_lead, bit 3 (8): akey_char, bit 4 (16): aval_char.
+priv const RFC9557_CC: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 10u8, 3u8, 0u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8,
+    19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 0u8, 0u8, 0u8, 0u8, 15u8,
+    0u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8,
+    31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 31u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@inline(always)
+@overflow(wrap)
 priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
+    (b - 48u8) <= 9u8
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+    ((b | 0x20u8) - 97u8) <= 25u8
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn is_ascii_lower(b: u8) -> bool {
-    b >= 97u8 && b <= 122u8
+    (b - 97u8) <= 25u8
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn to_ascii_lower(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    if (b - 65u8) <= 25u8 { b + 32u8 } else { b }
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn to_ascii_upper(b: u8) -> u8 {
-    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    if (b - 97u8) <= 25u8 { b - 32u8 } else { b }
 }
 
-@inline
+@inline(always)
 priv fn is_ascii_ws(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+    b <= 32u8 && (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8)
+}
+
+/// Fast inline 2-digit ASCII parser (`buf[pos..pos+2]`).
+@inline(always)
+@overflow(wrap)
+priv fn parse_2digits(buf: [u8], pos: u64) -> u64 fails { Error } {
+    if pos + 2u64 > buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: buf.len() }
+    }
+    let d0: u8 = buf[pos] - 48u8
+    let d1: u8 = buf[pos + 1u64] - 48u8
+    if d0 > 9u8 {
+        fail .Parse { kind: .InvalidDigit, at: pos }
+    }
+    if d1 > 9u8 {
+        fail .Parse { kind: .InvalidDigit, at: pos + 1u64 }
+    }
+    (d0.to_u64() * 10u64) + d1.to_u64()
+}
+
+/// Fast inline 4-digit ASCII parser (`buf[pos..pos+4]`).
+@inline(always)
+@overflow(wrap)
+priv fn parse_4digits(buf: [u8], pos: u64) -> u64 fails { Error } {
+    if pos + 4u64 > buf.len() {
+        fail .Parse { kind: .UnexpectedEof, at: buf.len() }
+    }
+    let d0: u8 = buf[pos] - 48u8
+    let d1: u8 = buf[pos + 1u64] - 48u8
+    let d2: u8 = buf[pos + 2u64] - 48u8
+    let d3: u8 = buf[pos + 3u64] - 48u8
+    if d0 > 9u8 { fail .Parse { kind: .InvalidDigit, at: pos } }
+    if d1 > 9u8 { fail .Parse { kind: .InvalidDigit, at: pos + 1u64 } }
+    if d2 > 9u8 { fail .Parse { kind: .InvalidDigit, at: pos + 2u64 } }
+    if d3 > 9u8 { fail .Parse { kind: .InvalidDigit, at: pos + 3u64 } }
+    d0.to_u64() * 1000u64 + d1.to_u64() * 100u64 + d2.to_u64() * 10u64 + d3.to_u64()
 }
 
 /// Parse exactly `count` ASCII digits at `buf[pos..pos + count]` into `u64` (zero allocations).
 @inline
+@overflow(wrap)
 priv fn parse_fixed_digits(buf: [u8], pos: u64, count: u64) -> u64 fails { Error } {
+    if count == 2u64 {
+        return parse_2digits(buf, pos)?
+    }
+    if count == 4u64 {
+        return parse_4digits(buf, pos)?
+    }
     if pos + count > buf.len() {
         fail .Parse { kind: .UnexpectedEof, at: buf.len() }
     }
     let acc: u64 = 0u64
-    for i in 0u64..count {
-        let b: u8 = buf[pos + i]
-        if !is_ascii_digit(b) {
+    let i: u64 = 0u64
+    while i < count {
+        let d: u8 = buf[pos + i] - 48u8
+        if d > 9u8 {
             fail .Parse { kind: .InvalidDigit, at: pos + i }
         }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
+        acc = acc * 10u64 + d.to_u64()
+        i += 1u64
     }
     acc
 }
 
 /// Parse `1..=max_digits` ASCII digits starting at `pos` into `(value, next_pos)`.
+/// Fast-paths 1..=2 digits inline and uses `@overflow(wrap)` for up to 18 digits (`< 10^18 < u64::MAX`).
+@inline
+@overflow(wrap)
 priv fn parse_var_digits(buf: [u8], pos: u64, max_digits: u64) -> (u64, u64) fails { Error } {
-    if pos >= buf.len() {
+    let n: u64 = buf.len()
+    if pos >= n {
         fail .Parse { kind: .UnexpectedEof, at: pos }
     }
-    if !is_ascii_digit(buf[pos]) {
+    let d0: u8 = buf[pos] - 48u8
+    if d0 > 9u8 {
         fail .Parse { kind: .InvalidDigit, at: pos }
     }
-    let acc: u64 = 0u64
-    let i: u64 = pos
-    let count: u64 = 0u64
+    let acc: u64 = d0.to_u64()
+    let i: u64 = pos + 1u64
+    if i >= n {
+        return (acc, i)
+    }
+    let d1: u8 = buf[i] - 48u8
+    if d1 > 9u8 {
+        return (acc, i)
+    }
+    if max_digits == 1u64 {
+        fail .Parse { kind: .DurationOverflow, at: i }
+    }
+    acc = acc * 10u64 + d1.to_u64()
+    i += 1u64
+    if i >= n {
+        return (acc, i)
+    }
+    let d2: u8 = buf[i] - 48u8
+    if d2 > 9u8 {
+        return (acc, i)
+    }
+    if max_digits == 2u64 {
+        fail .Parse { kind: .DurationOverflow, at: i }
+    }
+    acc = acc * 10u64 + d2.to_u64()
+    i += 1u64
+    let fast_end: u64 = pos + (if max_digits < 18u64 { max_digits } else { 18u64 })
+    if fast_end > n {
+        fast_end = n
+    }
+    while i < fast_end {
+        let d: u8 = buf[i] - 48u8
+        if d > 9u8 {
+            return (acc, i)
+        }
+        acc = acc * 10u64 + d.to_u64()
+        i += 1u64
+    }
+    if i >= n || (buf[i] - 48u8) > 9u8 {
+        return (acc, i)
+    }
+    parse_var_digits_slow(buf, pos, i, acc, max_digits)?
+}
+
+@cold
+priv fn parse_var_digits_slow(buf: [u8], pos: u64, start_i: u64, start_acc: u64, max_digits: u64) -> (u64, u64) fails { Error } {
+    let acc: u64 = start_acc
+    let i: u64 = start_i
+    let count: u64 = start_i - pos
     while i < buf.len() && is_ascii_digit(buf[i]) {
         if count >= max_digits {
             fail .Parse { kind: .DurationOverflow, at: i }
@@ -80,25 +211,132 @@ priv fn parse_var_digits(buf: [u8], pos: u64, max_digits: u64) -> (u64, u64) fai
     (acc, i)
 }
 
-/// Parse fractional decimal digits after `.` or `,` (1..=9 digits) scaled to `0..=999_999_999`.
+/// Parse fractional decimal digits after `.` or `,` (1..=9 digits) scaled to `0..=999_999_999`
+/// using zero integer divisions (single `POW10_I32` multiply at the end).
+@inline
+@overflow(wrap)
 priv fn parse_fraction_nanos(buf: [u8], pos: u64) -> (i32, u64) fails { Error } {
-    if pos >= buf.len() || !is_ascii_digit(buf[pos]) {
+    let n: u64 = buf.len()
+    if pos >= n {
         fail .Parse { kind: .InvalidDigit, at: pos }
     }
-    let acc: i32 = 0i32
-    let scale: i32 = 100_000_000i32
-    let i: u64 = pos
-    let digits: u64 = 0u64
-    while i < buf.len() && is_ascii_digit(buf[i]) {
-        if digits >= 9u64 {
-            fail .Parse { kind: .InvalidSyntax, at: i }
-        }
-        acc += (buf[i] - 48u8).to_i32() * scale
-        scale = scale / 10i32
-        i += 1u64
-        digits += 1u64
+    let d0: u8 = buf[pos] - 48u8
+    if d0 > 9u8 {
+        fail .Parse { kind: .InvalidDigit, at: pos }
     }
-    (acc, i)
+    let acc: i32 = d0.to_i32()
+    let i: u64 = pos + 1u64
+    let limit: u64 = pos + 9u64
+    let scan_end: u64 = if limit < n { limit } else { n }
+    while i < scan_end {
+        let d: u8 = buf[i] - 48u8
+        if d > 9u8 {
+            break
+        }
+        acc = acc * 10i32 + d.to_i32()
+        i += 1u64
+    }
+    if i == limit && i < n && (buf[i] - 48u8) <= 9u8 {
+        fail .Parse { kind: .InvalidSyntax, at: i }
+    }
+    let digits: u64 = i - pos
+    (acc * POW10_I32[9u64 - digits], i)
+}
+
+/// Write a 2-digit number `0..=99` into `buf[pos..pos+2]` via `DIGITS2` LUT.
+@inline(always)
+@overflow(wrap)
+priv fn write_2digits_buf(mut buf: [u8], pos: u64, v: u64) {
+    let idx: u64 = v << 1u64
+    buf[pos] = DIGITS2[idx]
+    buf[pos + 1u64] = DIGITS2[idx + 1u64]
+}
+
+/// Write an unsigned integer `v` in ASCII decimal into `buf[pos..]`, returning the new `pos`.
+@inline(always)
+@overflow(wrap)
+priv fn write_u64_buf(mut buf: [u8], pos: u64, v: u64) -> u64 {
+    if v < 10u64 {
+        buf[pos] = (48u64 + v).to_u8()
+        return pos + 1u64
+    }
+    if v < 100u64 {
+        let idx: u64 = v << 1u64
+        buf[pos] = DIGITS2[idx]
+        buf[pos + 1u64] = DIGITS2[idx + 1u64]
+        return pos + 2u64
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    while cur >= 100u64 {
+        let rem: u64 = (cur % 100u64) << 1u64
+        cur = cur / 100u64
+        tmp[len] = DIGITS2[rem + 1u64]
+        tmp[len + 1u64] = DIGITS2[rem]
+        len += 2u64
+    }
+    let p: u64 = pos
+    if cur >= 10u64 {
+        let idx: u64 = cur << 1u64
+        buf[p] = DIGITS2[idx]
+        buf[p + 1u64] = DIGITS2[idx + 1u64]
+        p += 2u64
+    } else {
+        buf[p] = (48u64 + cur).to_u8()
+        p += 1u64
+    }
+    let k: u64 = len
+    while k > 0u64 {
+        k -= 1u64
+        buf[p] = tmp[k]
+        p += 1u64
+    }
+    p
+}
+
+/// Write fractional nanoseconds `.fffffffff` (stripped of trailing zeros) into `buf[pos..]`, returning new `pos`.
+@inline
+@overflow(wrap)
+priv fn write_iso_fraction_buf(mut buf: [u8], pos: u64, nanos: i32) -> u64 {
+    if nanos <= 0i32 {
+        return pos
+    }
+    buf[pos] = 46u8
+    let p: u64 = pos + 1u64
+    let v: u64 = nanos.to_u64()
+    // Split into 3 chunks of 3 digits (hi=ms, mid=us, lo=ns) to minimize divisions.
+    let hi: u64 = v / 1_000_000u64
+    let r1: u64 = v % 1_000_000u64
+    let mid: u64 = r1 / 1_000u64
+    let lo: u64 = r1 % 1_000u64
+
+    let h0: u64 = hi / 100u64
+    let h12: u64 = (hi % 100u64) << 1u64
+    buf[p] = (48u64 + h0).to_u8()
+    buf[p + 1u64] = DIGITS2[h12]
+    buf[p + 2u64] = DIGITS2[h12 + 1u64]
+    let end: u64 = p + 3u64
+    if r1 != 0u64 {
+        let m0: u64 = mid / 100u64
+        let m12: u64 = (mid % 100u64) << 1u64
+        buf[p + 3u64] = (48u64 + m0).to_u8()
+        buf[p + 4u64] = DIGITS2[m12]
+        buf[p + 5u64] = DIGITS2[m12 + 1u64]
+        end = p + 6u64
+        if lo != 0u64 {
+            let l0: u64 = lo / 100u64
+            let l12: u64 = (lo % 100u64) << 1u64
+            buf[p + 6u64] = (48u64 + l0).to_u8()
+            buf[p + 7u64] = DIGITS2[l12]
+            buf[p + 8u64] = DIGITS2[l12 + 1u64]
+            end = p + 9u64
+        }
+    }
+    while end > p + 1u64 && buf[end - 1u64] == 48u8 {
+        end -= 1u64
+    }
+    end
 }
 
 /// Push a non-negative integer `v` zero-padded to at least `width` ASCII digits onto `b`.
@@ -345,29 +583,29 @@ priv struct ScannedAnnotations {
     pub critical_at: u64,
 }
 
-@inline
+@inline(always)
 priv fn is_tz_lead(b: u8) -> bool {
-    is_ascii_alpha(b) || b == 95u8 || b == 46u8
+    (RFC9557_CC[b.to_u64()] & 1u8) != 0u8
 }
 
-@inline
+@inline(always)
 priv fn is_tz_char(b: u8) -> bool {
-    is_tz_lead(b) || is_ascii_digit(b) || b == 45u8 || b == 43u8
+    (RFC9557_CC[b.to_u64()] & 2u8) != 0u8
 }
 
-@inline
+@inline(always)
 priv fn is_akey_lead(b: u8) -> bool {
-    is_ascii_lower(b) || b == 95u8
+    (RFC9557_CC[b.to_u64()] & 4u8) != 0u8
 }
 
-@inline
+@inline(always)
 priv fn is_akey_char(b: u8) -> bool {
-    is_akey_lead(b) || is_ascii_digit(b) || b == 45u8
+    (RFC9557_CC[b.to_u64()] & 8u8) != 0u8
 }
 
-@inline
+@inline(always)
 priv fn is_aval_char(b: u8) -> bool {
-    is_ascii_alpha(b) || is_ascii_digit(b)
+    (RFC9557_CC[b.to_u64()] & 16u8) != 0u8
 }
 
 /// Compare slice `buf[start..end]` against an ASCII literal `lit` with zero allocations.
@@ -550,15 +788,139 @@ priv fn scan_rfc9557_annotations(buf: [u8], pos: u64) -> (ScannedAnnotations, u6
     (res, p)
 }
 
+/// Fast zero-struct RFC 9557 annotation validator for `Timestamp.parse_bytes`.
+@overflow(wrap)
+priv fn validate_rfc9557_annotations_fast(buf: [u8], pos: u64) -> u64 fails { Error } {
+    let n: u64 = buf.len()
+    let p: u64 = pos
+    if p >= n || buf[p] != 91u8 {
+        return p
+    }
+    let first_start: u64 = p
+    let q: u64 = p + 1u64
+    if q < n && buf[q] == 33u8 {
+        q += 1u64
+    }
+    if q < n && (buf[q] == 43u8 || buf[q] == 45u8) {
+        let (_, _, after_off) = parse_offset_prefix(buf, q, false, false)?
+        if after_off >= n || buf[after_off] != 93u8 {
+            fail .Parse { kind: .InvalidAnnotation, at: after_off }
+        }
+        p = after_off + 1u64
+    } else if q < n && (RFC9557_CC[buf[q].to_u64()] & 1u8) != 0u8 {
+        let seg_end: u64 = scan_iana_component(buf, q)?
+        if seg_end < n && buf[seg_end] == 61u8 {
+            p = first_start
+        } else {
+            let cur: u64 = seg_end
+            while cur < n && buf[cur] == 47u8 {
+                cur = scan_iana_component(buf, cur + 1u64)?
+            }
+            if cur >= n || buf[cur] != 93u8 {
+                fail .Parse { kind: .InvalidAnnotation, at: cur }
+            }
+            p = cur + 1u64
+        }
+    } else {
+        fail .Parse { kind: .InvalidAnnotation, at: q }
+    }
+
+    let has_cal: bool = false
+    while p < n && buf[p] == 91u8 {
+        let ann_pos: u64 = p
+        p += 1u64
+        let crit: bool = false
+        if p < n && buf[p] == 33u8 {
+            crit = true
+            p += 1u64
+        }
+        let key_start: u64 = p
+        if p >= n || (RFC9557_CC[buf[p].to_u64()] & 4u8) == 0u8 {
+            fail .Parse { kind: .InvalidAnnotation, at: p }
+        }
+        p += 1u64
+        while p < n && (RFC9557_CC[buf[p].to_u64()] & 8u8) != 0u8 {
+            p += 1u64
+        }
+        let key_end: u64 = p
+        if p >= n || buf[p] != 61u8 {
+            fail .Parse { kind: .InvalidAnnotation, at: p }
+        }
+        p += 1u64
+        let val_start: u64 = p
+        if p >= n || (RFC9557_CC[buf[p].to_u64()] & 16u8) == 0u8 {
+            fail .Parse { kind: .InvalidAnnotation, at: p }
+        }
+        while p < n && (RFC9557_CC[buf[p].to_u64()] & 16u8) != 0u8 {
+            p += 1u64
+        }
+        while p < n && buf[p] == 45u8 {
+            p += 1u64
+            if p >= n || (RFC9557_CC[buf[p].to_u64()] & 16u8) == 0u8 {
+                fail .Parse { kind: .InvalidAnnotation, at: p }
+            }
+            while p < n && (RFC9557_CC[buf[p].to_u64()] & 16u8) != 0u8 {
+                p += 1u64
+            }
+        }
+        let val_end: u64 = p
+        if p >= n || buf[p] != 93u8 {
+            fail .Parse { kind: .InvalidAnnotation, at: p }
+        }
+        p += 1u64
+
+        // Fast check for `u-ca` (4 bytes = 0x61632d75 LE).
+        let is_cal: bool = (key_end - key_start) == 4u64
+            && std.bytes.load_u32_le(buf, key_start) == 0x6163_2d75u32
+        if is_cal {
+            if !has_cal {
+                has_cal = true
+            } else if crit {
+                fail .Parse { kind: .UnsupportedCriticalAnnotation, at: ann_pos }
+            }
+            if crit && !slice_eq_ascii_ci(buf, val_start, val_end, "iso8601") {
+                fail .Parse { kind: .UnsupportedCriticalAnnotation, at: ann_pos }
+            }
+        } else if crit {
+            fail .Parse { kind: .UnsupportedCriticalAnnotation, at: ann_pos }
+        }
+    }
+    p
+}
+
 // --- Public Zero-Allocation Byte Parsers (`@budget(max_heap_allocs: 0)` proven!) ---
 
 /// Parse an ISO 8601 civil `Date` from bytes (`YYYY-MM-DD`, `YYYYMMDD`, `-000044-03-15`, `+002026-12-30`).
+@overflow(wrap)
 pub fn Date.parse_bytes(input: [u8]) -> Date fails { Error } {
-    if input.len() == 0u64 {
+    let n: u64 = input.len()
+    if n == 10u64 && input[4u64] == 45u8 && input[7u64] == 45u8 {
+        // Fast path for standard 10-byte `YYYY-MM-DD`
+        let y0: u8 = input[0u64] - 48u8
+        let y1: u8 = input[1u64] - 48u8
+        let y2: u8 = input[2u64] - 48u8
+        let y3: u8 = input[3u64] - 48u8
+        let m0: u8 = input[5u64] - 48u8
+        let m1: u8 = input[6u64] - 48u8
+        let d0: u8 = input[8u64] - 48u8
+        let d1: u8 = input[9u64] - 48u8
+        if y0 <= 9u8 && y1 <= 9u8 && y2 <= 9u8 && y3 <= 9u8
+            && m0 <= 9u8 && m1 <= 9u8 && d0 <= 9u8 && d1 <= 9u8
+        {
+            let year: i16 = (y0.to_i32() * 1000i32 + y1.to_i32() * 100i32 + y2.to_i32() * 10i32 + y3.to_i32()).to_i16()
+            let month: i8 = (m0 * 10u8 + m1).to_i8()
+            let day: i8 = (d0 * 10u8 + d1).to_i8()
+            if month >= 1i8 && month <= 12i8 && day >= 1i8 && (day <= 28i8 || day <= days_in_month(year, month)) {
+                return Date { year, month, day }
+            }
+            return Date.new(year, month, day)?
+        }
+    }
+    if n == 0u64 {
         fail .Parse { kind: .Empty, at: 0u64 }
     }
     let (d, p) = parse_date_prefix(input, 0u64)?
-    if p != input.len() {
+    if p != n {
         fail .Parse { kind: .TrailingBytes, at: p }
     }
     d
@@ -643,12 +1005,121 @@ pub fn DateTime.parse(input: str) -> DateTime fails { Error } {
 /// Parse an RFC 3339 / ISO 8601 / RFC 9557 `Timestamp` from bytes with zero heap allocations.
 /// Accepts `Z`/`z`/`±HH:MM[:SS]`, `T`/`t`/` ` separators, and trailing RFC 9557 `[...]` annotations;
 /// fails on unsupported critical annotations (`[!foo=bar]`).
+@overflow(wrap)
 pub fn Timestamp.parse_bytes(input: [u8]) -> Timestamp fails { Error } {
-    if input.len() == 0u64 {
+    let n: u64 = input.len()
+    if n >= 20u64
+        && input[4u64] == 45u8
+        && input[7u64] == 45u8
+        && (input[10u64] == 84u8 || input[10u64] == 116u8 || input[10u64] == 32u8)
+        && input[13u64] == 58u8
+        && input[16u64] == 58u8
+    {
+        // Straight-line fast path for standard RFC 3339 `YYYY-MM-DDTHH:MM:SS[.f](Z|±HH:MM)[...]`
+        let y0: u8 = input[0u64] - 48u8
+        let y1: u8 = input[1u64] - 48u8
+        let y2: u8 = input[2u64] - 48u8
+        let y3: u8 = input[3u64] - 48u8
+        let m0: u8 = input[5u64] - 48u8
+        let m1: u8 = input[6u64] - 48u8
+        let d0: u8 = input[8u64] - 48u8
+        let d1: u8 = input[9u64] - 48u8
+        let h0: u8 = input[11u64] - 48u8
+        let h1: u8 = input[12u64] - 48u8
+        let n0: u8 = input[14u64] - 48u8
+        let n1: u8 = input[15u64] - 48u8
+        let s0: u8 = input[17u64] - 48u8
+        let s1: u8 = input[18u64] - 48u8
+        if y0 <= 9u8 && y1 <= 9u8 && y2 <= 9u8 && y3 <= 9u8
+            && m0 <= 9u8 && m1 <= 9u8 && d0 <= 9u8 && d1 <= 9u8
+            && h0 <= 9u8 && h1 <= 9u8 && n0 <= 9u8 && n1 <= 9u8
+            && s0 <= 9u8 && s1 <= 9u8
+        {
+            let year: i16 = (y0.to_i32() * 1000i32 + y1.to_i32() * 100i32 + y2.to_i32() * 10i32 + y3.to_i32()).to_i16()
+            let month: i8 = (m0 * 10u8 + m1).to_i8()
+            let day: i8 = (d0 * 10u8 + d1).to_i8()
+            let hour: i8 = (h0 * 10u8 + h1).to_i8()
+            let minute: i8 = (n0 * 10u8 + n1).to_i8()
+            let second: i8 = (s0 * 10u8 + s1).to_i8()
+            if second == 60i8 {
+                second = 59i8
+            }
+            if month >= 1i8 && month <= 12i8
+                && day >= 1i8 && (day <= 28i8 || day <= days_in_month(year, month))
+                && hour <= 23i8 && minute <= 59i8 && second <= 59i8
+            {
+                let p: u64 = 19u64
+                let nanos: i32 = 0i32
+                let b19: u8 = input[19u64]
+                if b19 == 46u8 || b19 == 44u8 {
+                    let (ns, np) = parse_fraction_nanos(input, 20u64)?
+                    nanos = ns
+                    p = np
+                    if p >= n {
+                        fail .Parse { kind: .MissingRequiredField, at: p }
+                    }
+                }
+                let oc: u8 = input[p]
+                let off_secs: i64 = 0i64
+                if oc == 90u8 || oc == 122u8 {
+                    p += 1u64
+                } else if (oc == 43u8 || oc == 45u8)
+                    && p + 6u64 <= n
+                    && input[p + 3u64] == 58u8
+                    && (p + 6u64 == n || input[p + 6u64] == 91u8)
+                {
+                    let oh0: u8 = input[p + 1u64] - 48u8
+                    let oh1: u8 = input[p + 2u64] - 48u8
+                    let om0: u8 = input[p + 4u64] - 48u8
+                    let om1: u8 = input[p + 5u64] - 48u8
+                    if oh0 <= 9u8 && oh1 <= 9u8 && om0 <= 9u8 && om1 <= 9u8 {
+                        let oh: i32 = (oh0 * 10u8 + oh1).to_i32()
+                        let om: i32 = (om0 * 10u8 + om1).to_i32()
+                        if oh <= 25i32 && om <= 59i32 {
+                            let tot: i64 = (oh * 3_600i32 + om * 60i32).to_i64()
+                            off_secs = if oc == 45u8 { -tot } else { tot }
+                            p += 6u64
+                        } else {
+                            let (off, _, p3) = parse_offset_prefix(input, p, true, true)?
+                            off_secs = off.seconds.to_i64()
+                            p = p3
+                        }
+                    } else {
+                        let (off, _, p3) = parse_offset_prefix(input, p, true, true)?
+                        off_secs = off.seconds.to_i64()
+                        p = p3
+                    }
+                } else {
+                    let (off, _, p3) = parse_offset_prefix(input, p, true, true)?
+                    off_secs = off.seconds.to_i64()
+                    p = p3
+                }
+                if p < n {
+                    p = validate_rfc9557_annotations_fast(input, p)?
+                    if p != n {
+                        fail .Parse { kind: .TrailingBytes, at: p }
+                    }
+                }
+                let ep_days: i64 = date_to_epoch_days(year, month, day).to_i64()
+                let sod: i64 = (hour.to_i32() * 3_600i32 + minute.to_i32() * 60i32 + second.to_i32()).to_i64()
+                let floor_secs: i64 = ep_days * SECS_PER_DAY + sod - off_secs
+                if floor_secs >= 0i64 {
+                    if floor_secs <= TIMESTAMP_MAX_SECS {
+                        return Timestamp { secs: floor_secs, nanos }
+                    }
+                    fail .OutOfRange { what: .TimestampSeconds, value: floor_secs }
+                }
+                let dur: SignedDuration = duration_from_floor_secs_nanos(floor_secs, nanos)
+                return Timestamp.new(dur.secs, dur.nanos)?
+            }
+        }
+    }
+
+    if n == 0u64 {
         fail .Parse { kind: .Empty, at: 0u64 }
     }
     let (d, p) = parse_date_prefix(input, 0u64)?
-    if p >= input.len() {
+    if p >= n {
         fail .Parse { kind: .MissingRequiredField, at: p }
     }
     let sep: u8 = input[p]
@@ -656,15 +1127,12 @@ pub fn Timestamp.parse_bytes(input: [u8]) -> Timestamp fails { Error } {
         fail .Parse { kind: .InvalidSyntax, at: p }
     }
     let (t, p2) = parse_time_prefix(input, p + 1u64)?
-    if p2 >= input.len() {
+    if p2 >= n {
         fail .Parse { kind: .MissingRequiredField, at: p2 }
     }
     let (off, _, p3) = parse_offset_prefix(input, p2, true, true)?
-    let (anns, p4) = scan_rfc9557_annotations(input, p3)?
-    if anns.critical_unknown {
-        fail .Parse { kind: .UnsupportedCriticalAnnotation, at: anns.critical_at }
-    }
-    if p4 != input.len() {
+    let p4: u64 = if p3 < n { validate_rfc9557_annotations_fast(input, p3)? } else { p3 }
+    if p4 != n {
         fail .Parse { kind: .TrailingBytes, at: p4 }
     }
     Timestamp.from_datetime(DateTime { date: d, time: t }, off)?
@@ -888,34 +1356,47 @@ priv fn apply_fraction_to_span(sp: Span, unit: Unit, frac_nanos: i32, at: u64) -
 }
 
 /// Zero-allocation ISO 8601 duration parser returning a `Span`.
+/// Accumulates components in scalar locals and constructs/negates `Span` once at completion.
+@overflow(wrap)
 pub fn Span.parse_iso_bytes(input: [u8]) -> Span fails { Error } {
-    if input.len() == 0u64 {
+    let n: u64 = input.len()
+    if n == 0u64 {
         fail .Parse { kind: .Empty, at: 0u64 }
     }
     let p: u64 = 0u64
     let neg: bool = false
-    if input[p] == 45u8 {
+    if input[0u64] == 45u8 {
         neg = true
-        p += 1u64
-    } else if input[p] == 43u8 {
-        p += 1u64
+        p = 1u64
+    } else if input[0u64] == 43u8 {
+        p = 1u64
     }
-    if p >= input.len() || (input[p] != 80u8 && input[p] != 112u8) {
+    if p >= n || (input[p] != 80u8 && input[p] != 112u8) {
         fail .Parse { kind: .InvalidDuration, at: p }
     }
     p += 1u64
-    if p >= input.len() {
+    if p >= n {
         fail .Parse { kind: .InvalidDuration, at: p }
     }
 
-    let sp: Span = SPAN_ZERO
+    let years: i16 = 0i16
+    let months: i32 = 0i32
+    let weeks: i32 = 0i32
+    let days: i32 = 0i32
+    let hours: i32 = 0i32
+    let minutes: i64 = 0i64
+    let seconds: i64 = 0i64
+    let millis: i64 = 0i64
+    let micros: i64 = 0i64
+    let nanos: i64 = 0i64
+
     let in_time: bool = false
     let any_unit: bool = false
     let any_after_t: bool = false
     let prev_rank: u8 = 255u8
     let saw_fraction: bool = false
 
-    while p < input.len() {
+    while p < n {
         let c: u8 = input[p]
         if c == 84u8 || c == 116u8 {
             if in_time || saw_fraction {
@@ -923,7 +1404,7 @@ pub fn Span.parse_iso_bytes(input: [u8]) -> Span fails { Error } {
             }
             in_time = true
             p += 1u64
-            if p >= input.len() {
+            if p >= n {
                 fail .Parse { kind: .InvalidDuration, at: p }
             }
             continue
@@ -936,16 +1417,16 @@ pub fn Span.parse_iso_bytes(input: [u8]) -> Span fails { Error } {
         let frac: i32 = 0i32
         let has_frac: bool = false
         let p3: u64 = p2
-        if p3 < input.len() && (input[p3] == 46u8 || input[p3] == 44u8) {
+        if p3 < n && (input[p3] == 46u8 || input[p3] == 44u8) {
             let (fn_val, np) = parse_fraction_nanos(input, p3 + 1u64)?
             frac = fn_val
             has_frac = true
             p3 = np
         }
-        if p3 >= input.len() {
+        if p3 >= n {
             fail .Parse { kind: .UnexpectedEof, at: p3 }
         }
-        let desig: u8 = to_ascii_upper(input[p3])
+        let desig: u8 = input[p3] & 0xdfu8 // ASCII upper for letters
         p = p3 + 1u64
         any_unit = true
 
@@ -953,76 +1434,91 @@ pub fn Span.parse_iso_bytes(input: [u8]) -> Span fails { Error } {
             if has_frac {
                 fail .Parse { kind: .FractionOnCalendarUnit, at: p3 }
             }
-            let unit_rank: u8 = match desig {
-                89u8 => 9u8, // Y
-                77u8 => 8u8, // M
-                87u8 => 7u8, // W
-                68u8 => 6u8, // D
-                _ => fail .Parse { kind: .InvalidUnit, at: p3 },
-            }
-            if unit_rank == prev_rank {
-                fail .Parse { kind: .DuplicateUnit, at: p3 }
-            }
-            if unit_rank > prev_rank {
-                fail .Parse { kind: .OutOfOrderUnit, at: p3 }
-            }
-            prev_rank = unit_rank
             if desig == 89u8 {
-                if val > SPAN_YEARS_MAX.to_u64() {
-                    fail .Parse { kind: .DurationOverflow, at: num_pos }
-                }
-                sp = sp.try_years(val.to_i16())?
+                if prev_rank == 9u8 { fail .Parse { kind: .DuplicateUnit, at: p3 } }
+                if 9u8 > prev_rank { fail .Parse { kind: .OutOfOrderUnit, at: p3 } }
+                prev_rank = 9u8
+                if val > SPAN_YEARS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                years = val.to_i16()
             } else if desig == 77u8 {
-                if val > SPAN_MONTHS_MAX.to_u64() {
-                    fail .Parse { kind: .DurationOverflow, at: num_pos }
-                }
-                sp = sp.try_months(val.to_i32())?
+                if prev_rank == 8u8 { fail .Parse { kind: .DuplicateUnit, at: p3 } }
+                if 8u8 > prev_rank { fail .Parse { kind: .OutOfOrderUnit, at: p3 } }
+                prev_rank = 8u8
+                if val > SPAN_MONTHS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                months = val.to_i32()
             } else if desig == 87u8 {
-                if val > SPAN_WEEKS_MAX.to_u64() {
-                    fail .Parse { kind: .DurationOverflow, at: num_pos }
-                }
-                sp = sp.try_weeks(val.to_i32())?
+                if prev_rank == 7u8 { fail .Parse { kind: .DuplicateUnit, at: p3 } }
+                if 7u8 > prev_rank { fail .Parse { kind: .OutOfOrderUnit, at: p3 } }
+                prev_rank = 7u8
+                if val > SPAN_WEEKS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                weeks = val.to_i32()
+            } else if desig == 68u8 {
+                if prev_rank == 6u8 { fail .Parse { kind: .DuplicateUnit, at: p3 } }
+                if 6u8 > prev_rank { fail .Parse { kind: .OutOfOrderUnit, at: p3 } }
+                prev_rank = 6u8
+                if val > SPAN_DAYS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                days = val.to_i32()
             } else {
-                if val > SPAN_DAYS_MAX.to_u64() {
-                    fail .Parse { kind: .DurationOverflow, at: num_pos }
-                }
-                sp = sp.try_days(val.to_i32())?
+                fail .Parse { kind: .InvalidUnit, at: p3 }
             }
         } else {
             any_after_t = true
-            let unit: Unit = match desig {
-                72u8 => .Hour,   // H
-                77u8 => .Minute, // M
-                83u8 => .Second, // S
-                _ => fail .Parse { kind: .InvalidUnit, at: p3 },
-            }
-            let unit_rank: u8 = unit.rank()
-            if unit_rank == prev_rank {
-                fail .Parse { kind: .DuplicateUnit, at: p3 }
-            }
-            if unit_rank > prev_rank {
-                fail .Parse { kind: .OutOfOrderUnit, at: p3 }
-            }
-            prev_rank = unit_rank
-            if unit is .Hour {
-                if val > SPAN_HOURS_MAX.to_u64() {
-                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+            if desig == 72u8 {
+                if prev_rank == 5u8 { fail .Parse { kind: .DuplicateUnit, at: p3 } }
+                if 5u8 > prev_rank { fail .Parse { kind: .OutOfOrderUnit, at: p3 } }
+                prev_rank = 5u8
+                if val > SPAN_HOURS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                hours = val.to_i32()
+                if has_frac {
+                    saw_fraction = true
+                    if frac != 0i32 {
+                        let total_ns: i64 = frac.to_i64() * SECS_PER_HOUR
+                        minutes = total_ns / NANOS_PER_MIN
+                        let r1: i64 = total_ns % NANOS_PER_MIN
+                        seconds = r1 / NANOS_PER_SEC
+                        let r2: i64 = r1 % NANOS_PER_SEC
+                        millis = r2 / NANOS_PER_MILLI
+                        let r3: i64 = r2 % NANOS_PER_MILLI
+                        micros = r3 / NANOS_PER_MICRO
+                        nanos = r3 % NANOS_PER_MICRO
+                    }
                 }
-                sp = sp.try_hours(val.to_i32())?
-            } else if unit is .Minute {
-                if val > SPAN_MINUTES_MAX.to_u64() {
-                    fail .Parse { kind: .DurationOverflow, at: num_pos }
+            } else if desig == 77u8 {
+                if prev_rank == 4u8 { fail .Parse { kind: .DuplicateUnit, at: p3 } }
+                if 4u8 > prev_rank { fail .Parse { kind: .OutOfOrderUnit, at: p3 } }
+                prev_rank = 4u8
+                if val > SPAN_MINUTES_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                minutes = val.to_i64()
+                if has_frac {
+                    saw_fraction = true
+                    if frac != 0i32 {
+                        let total_ns: i64 = frac.to_i64() * SECS_PER_MIN
+                        seconds = total_ns / NANOS_PER_SEC
+                        let r1: i64 = total_ns % NANOS_PER_SEC
+                        millis = r1 / NANOS_PER_MILLI
+                        let r2: i64 = r1 % NANOS_PER_MILLI
+                        micros = r2 / NANOS_PER_MICRO
+                        nanos = r2 % NANOS_PER_MICRO
+                    }
                 }
-                sp = sp.try_minutes(val.to_i64())?
+            } else if desig == 83u8 {
+                if prev_rank == 3u8 { fail .Parse { kind: .DuplicateUnit, at: p3 } }
+                if 3u8 > prev_rank { fail .Parse { kind: .OutOfOrderUnit, at: p3 } }
+                prev_rank = 3u8
+                if val > SPAN_SECONDS_MAX.to_u64() { fail .Parse { kind: .DurationOverflow, at: num_pos } }
+                seconds = val.to_i64()
+                if has_frac {
+                    saw_fraction = true
+                    if frac != 0i32 {
+                        let fn64: i64 = frac.to_i64()
+                        millis = fn64 / NANOS_PER_MILLI
+                        let r1: i64 = fn64 % NANOS_PER_MILLI
+                        micros = r1 / NANOS_PER_MICRO
+                        nanos = r1 % NANOS_PER_MICRO
+                    }
+                }
             } else {
-                if val > SPAN_SECONDS_MAX.to_u64() {
-                    fail .Parse { kind: .DurationOverflow, at: num_pos }
-                }
-                sp = sp.try_seconds(val.to_i64())?
-            }
-            if has_frac {
-                saw_fraction = true
-                sp = apply_fraction_to_span(sp, unit, frac, p3)?
+                fail .Parse { kind: .InvalidUnit, at: p3 }
             }
         }
     }
@@ -1030,7 +1526,33 @@ pub fn Span.parse_iso_bytes(input: [u8]) -> Span fails { Error } {
     if !any_unit || (in_time && !any_after_t) {
         fail .Parse { kind: .InvalidDuration, at: p }
     }
-    if neg { sp.negate() } else { sp }
+    if neg {
+        Span {
+            years: -years,
+            months: -months,
+            weeks: -weeks,
+            days: -days,
+            hours: -hours,
+            minutes: -minutes,
+            seconds: -seconds,
+            milliseconds: -millis,
+            microseconds: -micros,
+            nanoseconds: -nanos,
+        }
+    } else {
+        Span {
+            years,
+            months,
+            weeks,
+            days,
+            hours,
+            minutes,
+            seconds,
+            milliseconds: millis,
+            microseconds: micros,
+            nanoseconds: nanos,
+        }
+    }
 }
 
 /// Parse an ISO 8601 duration string into a `Span`.
@@ -1219,23 +1741,60 @@ impl std.Show for Offset {
 }
 
 /// Format `ts` as RFC 3339 / ISO 8601 UTC (`2026-12-30T19:57:28.123456789Z`).
+/// Formats into a stack buffer with `DIGITS2` so 20-byte timestamps return inline SSO `str` with zero heap allocations!
+@overflow(wrap)
 pub fn Timestamp.to_iso_string(ts: Timestamp) -> str {
-    let dt: DateTime = ts.to_datetime(OFFSET_UTC)
-    let b: std.text.Builder = std.text.Builder.with_capacity(33u64)
-    push_iso_year(mut b, dt.date.year)
-    b.push_byte(45u8)
-    push_padded_u64(mut b, dt.date.month.to_u64(), 2u64, 48u8)
-    b.push_byte(45u8)
-    push_padded_u64(mut b, dt.date.day.to_u64(), 2u64, 48u8)
-    b.push_byte(84u8)
-    push_padded_u64(mut b, dt.time.hour.to_u64(), 2u64, 48u8)
-    b.push_byte(58u8)
-    push_padded_u64(mut b, dt.time.minute.to_u64(), 2u64, 48u8)
-    b.push_byte(58u8)
-    push_padded_u64(mut b, dt.time.second.to_u64(), 2u64, 48u8)
-    push_iso_fraction(mut b, dt.time.nanosecond)
-    b.push_byte(90u8)
-    b.finish()
+    let floor_secs: i64 = if ts.nanos < 0i32 { ts.secs - 1i64 } else { ts.secs }
+    let civil_nanos: i32 = if ts.nanos < 0i32 { ts.nanos + NANOS_PER_SEC_I32 } else { ts.nanos }
+    let epoch_days: i32 = if floor_secs >= 0i64 {
+        (floor_secs / SECS_PER_DAY).to_i32()
+    } else {
+        div_euclid_i64(floor_secs, SECS_PER_DAY).to_i32()
+    }
+    let sec_of_day: u64 = if floor_secs >= 0i64 {
+        (floor_secs % SECS_PER_DAY).to_u64()
+    } else {
+        rem_euclid_i64(floor_secs, SECS_PER_DAY).to_u64()
+    }
+    let (year, month, day) = epoch_days_to_ymd_unchecked(epoch_days)
+    let hour: u64 = sec_of_day / 3_600u64
+    let rem: u64 = sec_of_day % 3_600u64
+    let minute: u64 = rem / 60u64
+    let second: u64 = rem % 60u64
+
+    let buf: [u8; 40] = [0u8; 40]
+    let pos: u64 = 0u64
+    if year >= 0i16 {
+        let y: u64 = year.to_u64()
+        write_2digits_buf(mut buf, 0u64, y / 100u64)
+        write_2digits_buf(mut buf, 2u64, y % 100u64)
+        pos = 4u64
+    } else {
+        let y: u64 = (-year.to_i64()).to_u64()
+        buf[0u64] = 45u8
+        buf[1u64] = 48u8
+        buf[2u64] = 48u8
+        write_2digits_buf(mut buf, 3u64, y / 100u64)
+        write_2digits_buf(mut buf, 5u64, y % 100u64)
+        pos = 7u64
+    }
+    buf[pos] = 45u8
+    write_2digits_buf(mut buf, pos + 1u64, month.to_u64())
+    buf[pos + 3u64] = 45u8
+    write_2digits_buf(mut buf, pos + 4u64, day.to_u64())
+    buf[pos + 6u64] = 84u8
+    write_2digits_buf(mut buf, pos + 7u64, hour)
+    buf[pos + 9u64] = 58u8
+    write_2digits_buf(mut buf, pos + 10u64, minute)
+    buf[pos + 12u64] = 58u8
+    write_2digits_buf(mut buf, pos + 13u64, second)
+    pos += 15u64
+    if civil_nanos != 0i32 {
+        pos = write_iso_fraction_buf(mut buf, pos, civil_nanos)
+    }
+    buf[pos] = 90u8
+    pos += 1u64
+    std.bytes.to_str_ascii(buf[0u64..pos]) ?? ""
 }
 
 /// Format `ts` projected at `offset` (`2026-12-30T16:57:28-03:00`).
@@ -1315,60 +1874,97 @@ pub fn ParsedIxdtf.to_iso_string(p: ParsedIxdtf) -> str {
 }
 
 /// Format `sp` as ISO 8601 duration (`P1Y2M3W4DT5H6M7.123456789S`, `-PT30M`, `PT0S`).
+/// Uses stack buffer + pure 64-bit subsecond normalization (zero `U128`, zero heap allocation for <= 23 B).
+@overflow(wrap)
 pub fn Span.to_iso_string(sp: Span) -> str {
-    if sp.is_zero() {
+    let ay: u64 = (if sp.years < 0i16 { -sp.years.to_i32() } else { sp.years.to_i32() }).to_u64()
+    let amo: u64 = (if sp.months < 0i32 { -sp.months } else { sp.months }).to_u64()
+    let aw: u64 = (if sp.weeks < 0i32 { -sp.weeks } else { sp.weeks }).to_u64()
+    let ad: u64 = (if sp.days < 0i32 { -sp.days } else { sp.days }).to_u64()
+    let ah: u64 = (if sp.hours < 0i32 { -sp.hours } else { sp.hours }).to_u64()
+    let ami: u64 = if sp.minutes < 0i64 { (-sp.minutes).to_u64() } else { sp.minutes.to_u64() }
+    let as_: u64 = if sp.seconds < 0i64 { (-sp.seconds).to_u64() } else { sp.seconds.to_u64() }
+    let ams: u64 = if sp.milliseconds < 0i64 { (-sp.milliseconds).to_u64() } else { sp.milliseconds.to_u64() }
+    let aus: u64 = if sp.microseconds < 0i64 { (-sp.microseconds).to_u64() } else { sp.microseconds.to_u64() }
+    let ans: u64 = if sp.nanoseconds < 0i64 { (-sp.nanoseconds).to_u64() } else { sp.nanoseconds.to_u64() }
+
+    if (ay | amo | aw | ad | ah | ami | as_ | ams | aus | ans) == 0u64 {
         return "PT0S"
     }
-    let neg: bool = sp.is_negative()
-    let a: Span = sp.abs()
-    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    let neg: bool = sp.years < 0i16
+        || sp.months < 0i32
+        || sp.weeks < 0i32
+        || sp.days < 0i32
+        || sp.hours < 0i32
+        || sp.minutes < 0i64
+        || sp.seconds < 0i64
+        || sp.milliseconds < 0i64
+        || sp.microseconds < 0i64
+        || sp.nanoseconds < 0i64
+
+    let buf: [u8; 160] = [0u8; 160]
+    let pos: u64 = 0u64
     if neg {
-        b.push_byte(45u8)
+        buf[0u64] = 45u8
+        pos = 1u64
     }
-    b.push_byte(80u8)
-    if a.years != 0i16 {
-        b.push_u64(a.years.to_u64())
-        b.push_byte(89u8)
+    buf[pos] = 80u8
+    pos += 1u64
+    if ay != 0u64 {
+        pos = write_u64_buf(mut buf, pos, ay)
+        buf[pos] = 89u8
+        pos += 1u64
     }
-    if a.months != 0i32 {
-        b.push_u64(a.months.to_u64())
-        b.push_byte(77u8)
+    if amo != 0u64 {
+        pos = write_u64_buf(mut buf, pos, amo)
+        buf[pos] = 77u8
+        pos += 1u64
     }
-    if a.weeks != 0i32 {
-        b.push_u64(a.weeks.to_u64())
-        b.push_byte(87u8)
+    if aw != 0u64 {
+        pos = write_u64_buf(mut buf, pos, aw)
+        buf[pos] = 87u8
+        pos += 1u64
     }
-    if a.days != 0i32 {
-        b.push_u64(a.days.to_u64())
-        b.push_byte(68u8)
+    if ad != 0u64 {
+        pos = write_u64_buf(mut buf, pos, ad)
+        buf[pos] = 68u8
+        pos += 1u64
     }
-    let has_subsec: bool = a.seconds != 0i64 || a.milliseconds != 0i64 || a.microseconds != 0i64 || a.nanoseconds != 0i64
-    if a.hours != 0i32 || a.minutes != 0i64 || has_subsec {
-        b.push_byte(84u8)
-        if a.hours != 0i32 {
-            b.push_u64(a.hours.to_u64())
-            b.push_byte(72u8)
+    let subsec_any: bool = (as_ | ams | aus | ans) != 0u64
+    if (ah | ami) != 0u64 || subsec_any {
+        buf[pos] = 84u8
+        pos += 1u64
+        if ah != 0u64 {
+            pos = write_u64_buf(mut buf, pos, ah)
+            buf[pos] = 72u8
+            pos += 1u64
         }
-        if a.minutes != 0i64 {
-            b.push_u64(a.minutes.to_u64())
-            b.push_byte(77u8)
+        if ami != 0u64 {
+            pos = write_u64_buf(mut buf, pos, ami)
+            buf[pos] = 77u8
+            pos += 1u64
         }
-        if has_subsec {
-            // Combine seconds + ms + us + ns into exact whole seconds + subsec nanoseconds using U128.
-            let sub_ns: U128 = u128_from_u64(a.nanoseconds.to_u64())
-            let u_ns: U128 = u64_mul_wide(a.microseconds.to_u64(), NANOS_PER_MICRO.to_u64())
-            let m_ns: U128 = u64_mul_wide(a.milliseconds.to_u64(), NANOS_PER_MILLI.to_u64())
-            let s_ns: U128 = u64_mul_wide(a.seconds.to_u64(), NANOS_PER_SEC.to_u64())
-            let sum1: U128 = u128_checked_add(sub_ns, u_ns) ?? sub_ns
-            let sum2: U128 = u128_checked_add(sum1, m_ns) ?? sum1
-            let total: U128 = u128_checked_add(sum2, s_ns) ?? sum2
-            let (whole_s, rem_ns) = u128_div_rem(total, u128_from_u64(NANOS_PER_SEC.to_u64())) ?? (u128_zero(), u128_zero())
-            b.push_u64(whole_s.lo)
-            push_iso_fraction(mut b, rem_ns.lo.to_i32())
-            b.push_byte(83u8)
+        if subsec_any {
+            if (ams | aus | ans) == 0u64 {
+                pos = write_u64_buf(mut buf, pos, as_)
+            } else {
+                // Overflow-free pure u64 combination (valid Span bounds guarantee max sum < 2e12 s).
+                let s_tot: u64 = as_ + (ams / 1_000u64) + (aus / 1_000_000u64) + (ans / 1_000_000_000u64)
+                let rem: u64 = (ams % 1_000u64) * 1_000_000u64
+                    + (aus % 1_000_000u64) * 1_000u64
+                    + (ans % 1_000_000_000u64)
+                let whole_s: u64 = s_tot + (rem / 1_000_000_000u64)
+                let rem_ns: i32 = (rem % 1_000_000_000u64).to_i32()
+                pos = write_u64_buf(mut buf, pos, whole_s)
+                if rem_ns != 0i32 {
+                    pos = write_iso_fraction_buf(mut buf, pos, rem_ns)
+                }
+            }
+            buf[pos] = 83u8
+            pos += 1u64
         }
     }
-    b.finish()
+    std.bytes.to_str_ascii(buf[0u64..pos]) ?? ""
 }
 
 impl std.Show for Span {

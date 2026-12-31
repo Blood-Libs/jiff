@@ -315,16 +315,27 @@ pub fn Date.since_days(d: Date, other: Date) -> i32 {
 }
 
 /// Add `months` to `month` (`1..=12`), returning `(new_month_1_to_12, year_carry)`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn month_add_overflowing(month: i8, span_months: i32) -> (i8, i32) {
     let total: i32 = (month.to_i32() - 1i32) + span_months
+    if total >= 0i32 && total < 12i32 {
+        return ((total + 1i32).to_i8(), 0i32)
+    }
+    if total >= 12i32 && total < 24i32 {
+        return ((total - 11i32).to_i8(), 1i32)
+    }
+    if total >= -12i32 && total < 0i32 {
+        return ((total + 13i32).to_i8(), -1i32)
+    }
     let years: i32 = div_euclid_i32(total, 12i32)
     let rem: i32 = rem_euclid_i32(total, 12i32) + 1i32
     (rem.to_i8(), years)
 }
 
 /// Step `(year, month)` forward (`delta = 1`) or backward (`delta = -1`) by one month.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn month_step_one(year: i16, month: i8, delta: i8) -> (i16, i8) fails { Error } {
     let m: i8 = month + delta
     if m < 1i8 {
@@ -345,11 +356,15 @@ priv fn month_step_one(year: i16, month: i8, delta: i8) -> (i16, i8) fails { Err
 /// Add a `Span` to `d` with Temporal/Jiff end-of-month clamping for year/month additions
 /// (e.g. `2024-01-31 + 1mo = 2024-02-29`, `2023-01-31 + 1mo = 2023-02-28`, `2024-02-29 + 1y = 2025-02-28`).
 @inline
+@overflow(wrap)
 pub fn Date.checked_add_span(d: Date, span: Span) -> Date fails { Error } {
-    if span.is_zero() {
-        return d
-    }
-    if span.years == 0i16 && span.months == 0i32 && span.weeks == 0i32 && !span.has_time_units() {
+    let has_time: bool = span.hours != 0i32
+        || span.minutes != 0i64
+        || span.seconds != 0i64
+        || span.milliseconds != 0i64
+        || span.microseconds != 0i64
+        || span.nanoseconds != 0i64
+    if span.years == 0i16 && span.months == 0i32 && span.weeks == 0i32 && !has_time {
         return d.checked_add_days(span.days)?
     }
     let (new_month, carry_years) = month_add_overflowing(d.month, span.months)
@@ -357,11 +372,31 @@ pub fn Date.checked_add_span(d: Date, span: Span) -> Date fails { Error } {
     if new_year_i64 < YEAR_MIN.to_i64() || new_year_i64 > YEAR_MAX.to_i64() {
         fail .OutOfRange { what: .Year, value: new_year_i64 }
     }
-    let clamped: Date = Date.new_constrain(new_year_i64.to_i16(), new_month, d.day)?
-    let total_days: i64 = clamped.to_epoch_days().to_i64()
+    let ny: i16 = new_year_i64.to_i16()
+    let dim: i8 = days_in_month(ny, new_month)
+    let clamped_day: i8 = if d.day <= dim { d.day } else { dim }
+
+    // Fast path for small non-negative day additions (0..=28) with no weeks/time: avoids epoch-day round-trip!
+    if !has_time && span.weeks == 0i32 && span.days >= 0i32 && span.days <= 28i32 {
+        let nd: i32 = clamped_day.to_i32() + span.days
+        let dim32: i32 = dim.to_i32()
+        if nd <= dim32 {
+            return Date { year: ny, month: new_month, day: nd.to_i8() }
+        }
+        let rem_day: i8 = (nd - dim32).to_i8()
+        if new_month == 12i8 {
+            if ny == YEAR_MAX {
+                fail .OutOfRange { what: .EpochDays, value: EPOCH_DAY_MAX.to_i64() + 1i64 }
+            }
+            return Date { year: ny + 1i16, month: 1i8, day: rem_day }
+        }
+        return Date { year: ny, month: new_month + 1i8, day: rem_day }
+    }
+
+    let total_days: i64 = date_to_epoch_days(ny, new_month, clamped_day).to_i64()
         + span.weeks.to_i64() * 7i64
         + span.days.to_i64()
-    if span.has_time_units() {
+    if has_time {
         let time_dur: SignedDuration = span.time_only_duration()?
         let time_days: i64 = time_dur.secs / SECS_PER_DAY
         let with_time: i64 = total_days + time_days
@@ -403,21 +438,22 @@ pub fn Date.checked_sub_duration(d: Date, dur: SignedDuration) -> Date fails { E
 }
 
 /// Compute the balanced `Span` from `d` until `other` using `largest` (`Day`, `Week`, `Month`, or `Year`).
+@overflow(wrap)
 pub fn Date.until(d: Date, other: Date, largest: Unit) -> Span fails { Error } {
     if largest < .Day {
         fail .InvalidUnitConfig { kind: .UnsupportedUnit }
     }
-    if d == other {
-        return Span.new()
+    if d.year == other.year && d.month == other.month && d.day == other.day {
+        return SPAN_ZERO
     }
     if largest <= .Week {
-        let diff_days: i32 = d.until_days(other)
+        let diff_days: i32 = date_to_epoch_days(other.year, other.month, other.day) - date_to_epoch_days(d.year, d.month, d.day)
         if largest is .Week {
             let weeks: i32 = diff_days / 7i32
             let rem_days: i32 = diff_days % 7i32
-            return Span.new().try_weeks(weeks)?.try_days(rem_days)?
+            return Span { weeks, days: rem_days, ..SPAN_ZERO }
         }
-        return Span.new().try_days(diff_days)?
+        return Span { days: diff_days, ..SPAN_ZERO }
     }
 
     let year1: i16 = d.year
@@ -439,7 +475,7 @@ pub fn Date.until(d: Date, other: Date, largest: Unit) -> Span fails { Error } {
         } else {
             -1i8
         }
-        let days_in_m2: i8 = other.days_in_month()
+        let days_in_m2: i8 = days_in_month(year2, month2)
         let day_correct: i32 = 0i32
         let day_sign: i8 = if days > 0i32 { 1i8 } else if days < 0i32 { -1i8 } else { 0i8 }
         if day_sign == -sign {
@@ -478,7 +514,8 @@ pub fn Date.until(d: Date, other: Date, largest: Unit) -> Span fails { Error } {
         months = total_months.to_i32()
         years = 0i32
     }
-    Span.new().try_years(years.to_i16())?.try_months(months)?.try_days(days)?
+    // `years`, `months`, `days` already share consistent signs and lie within valid Date-diff bounds.
+    Span { years: years.to_i16(), months, days, ..SPAN_ZERO }
 }
 
 /// Compute the balanced `Span` elapsed since `other` (`-(d.until(other, largest))`).

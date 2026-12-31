@@ -281,9 +281,61 @@ pub fn DateTime.round(dt: DateTime, opts: RoundOptions) -> DateTime fails { Erro
 }
 
 /// Round a `Timestamp` (`smallest in Nanosecond..=Hour`, increment divides one 24-hour civil day).
+/// Pure 64-bit integer fast path for whole-second units (`Second`, `Minute`, `Hour`), avoiding 128-bit
+/// division completely while matching TC39 Temporal / Jiff 9-mode rounding bit-for-bit.
+@overflow(wrap)
 pub fn Timestamp.round(ts: Timestamp, opts: RoundOptions) -> Timestamp fails { Error } {
+    let inc: i64 = opts.increment
+    if inc < 1i64 || inc > INCREMENT_MAX {
+        fail .OutOfRange { what: .Increment, value: inc }
+    }
+    if opts.smallest >= .Second && opts.smallest <= .Hour {
+        let (day_max, unit_secs) = match opts.smallest {
+            .Second => (SECS_PER_DAY, 1u64),
+            .Minute => (MINS_PER_DAY, 60u64),
+            _ => (HOURS_PER_DAY, 3_600u64),
+        }
+        if inc > day_max || (day_max % inc) != 0i64 {
+            fail .InvalidUnitConfig { kind: .IncrementMustDivide }
+        }
+        let step_secs: u64 = inc.to_u64() * unit_secs
+        let neg: bool = ts.secs < 0i64 || ts.nanos < 0i32
+        let mag_secs: u64 = if ts.secs < 0i64 { (-ts.secs).to_u64() } else { ts.secs.to_u64() }
+        let mag_nanos: u64 = (if ts.nanos < 0i32 { -ts.nanos } else { ts.nanos }).to_u64()
+        let q: u64 = mag_secs / step_secs
+        let r_secs: u64 = mag_secs % step_secs
+        if r_secs == 0u64 && mag_nanos == 0u64 {
+            return ts
+        }
+        // step_secs <= 86400 => step_secs * 1e9 <= 8.64e13, fits easily in u64!
+        let r_ns: u64 = r_secs * 1_000_000_000u64 + mag_nanos
+        let half_ns: u64 = step_secs * 500_000_000u64
+        let tie: bool = r_ns == half_ns
+        let expand_is_nearer: bool = r_ns > half_ns
+        let q_is_odd: bool = (q & 1u64) == 1u64
+        let should_expand: bool = match opts.mode {
+            .HalfExpand => r_ns >= half_ns,
+            .Ceil => !neg,
+            .Floor => neg,
+            .Expand => true,
+            .Trunc => false,
+            .HalfCeil => expand_is_nearer || (tie && !neg),
+            .HalfFloor => expand_is_nearer || (tie && neg),
+            .HalfTrunc => expand_is_nearer,
+            .HalfEven => expand_is_nearer || (tie && q_is_odd),
+        }
+        let final_q: u64 = if should_expand { q + 1u64 } else { q }
+        let mag_res: i64 = (final_q * step_secs).to_i64()
+        let res_secs: i64 = if neg { -mag_res } else { mag_res }
+        if res_secs < TIMESTAMP_MIN_SECS || res_secs > TIMESTAMP_MAX_SECS {
+            fail .OutOfRange { what: .TimestampSeconds, value: res_secs }
+        }
+        return Timestamp { secs: res_secs, nanos: 0i32 }
+    }
     let day_max: i64 = timestamp_day_max_divide(opts.smallest)?
-    let inc: i64 = check_increment_le_divides(opts.increment, day_max)?
+    if inc > day_max || (day_max % inc) != 0i64 {
+        fail .InvalidUnitConfig { kind: .IncrementMustDivide }
+    }
     let unit_ns: i64 = opts.smallest.invariant_nanos()?
     let step_dur: SignedDuration = SignedDuration.from_nanos(unit_ns).checked_mul_i64(inc)?
     let rounded: SignedDuration = round_duration_by(opts.mode, ts.as_duration(), step_dur)?

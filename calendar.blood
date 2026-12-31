@@ -40,7 +40,8 @@ pub const NANOS_PER_MICRO_I32: i32 = 1_000i32
 pub const SECS_PER_DAY_I32: i32 = 86_400i32
 
 /// Euclidean division for `i64` with positive divisor `d > 0`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn div_euclid_i64(a: i64, d: i64) -> i64 {
     let q: i64 = a / d
     let r: i64 = a % d
@@ -48,14 +49,16 @@ priv fn div_euclid_i64(a: i64, d: i64) -> i64 {
 }
 
 /// Euclidean remainder for `i64` with positive divisor `d > 0`, always in `0..d`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn rem_euclid_i64(a: i64, d: i64) -> i64 {
     let r: i64 = a % d
     if r < 0i64 { r + d } else { r }
 }
 
 /// Euclidean division for `i32` with positive divisor `d > 0`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn div_euclid_i32(a: i32, d: i32) -> i32 {
     let q: i32 = a / d
     let r: i32 = a % d
@@ -63,7 +66,8 @@ priv fn div_euclid_i32(a: i32, d: i32) -> i32 {
 }
 
 /// Euclidean remainder for `i32` with positive divisor `d > 0`, always in `0..d`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn rem_euclid_i32(a: i32, d: i32) -> i32 {
     let r: i32 = a % d
     if r < 0i32 { r + d } else { r }
@@ -258,7 +262,7 @@ pub fn Weekday.long_name(w: Weekday) -> str {
 
 /// Returns `true` iff `year` is a leap year in the proleptic Gregorian calendar.
 /// Uses Falk Hüffner / Ben Joffe's branchless O(1) check shifted by 82×400-year cycles.
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn is_leap_year(year: i16) -> bool {
     let shifted: u32 = (year.to_i32() + 32_800i32).to_u32()
@@ -266,13 +270,14 @@ pub fn is_leap_year(year: i16) -> bool {
 }
 
 /// Returns the number of days in `year` (`365` or `366`).
-@inline
+@inline(always)
 pub fn days_in_year(year: i16) -> i16 {
     if is_leap_year(year) { 366i16 } else { 365i16 }
 }
 
 /// Returns the number of days in `(year, month)` for `month in 1..=12` (returns `0` if invalid).
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn days_in_month(year: i16, month: i8) -> i8 {
     if month < 1i8 || month > 12i8 {
         return 0i8
@@ -295,9 +300,10 @@ priv const CUM_DAYS_LEAP: [i16; 13] = [
 ]
 
 /// O(1) 1-indexed ordinal day of the year (`1..=366`) for a valid `(year, month, day)`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn day_of_year(year: i16, month: i8, day: i8) -> i16 {
-    let idx: u64 = std.num.clamp(month.to_i64(), 0i64, 12i64).to_u64()
+    let idx: u64 = if month < 1i8 { 0u64 } else if month > 12i8 { 12u64 } else { month.to_u64() }
     let base: i16 = if is_leap_year(year) {
         CUM_DAYS_LEAP[idx]
     } else {
@@ -308,7 +314,8 @@ pub fn day_of_year(year: i16, month: i8, day: i8) -> i16 {
 
 /// O(1) branchless Neri-Schneider conversion from proleptic Gregorian `(year, month, day)`
 /// to signed Unix epoch days (`1970-01-01 == 0`). Valid across the full `-9999..=9999` range.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn date_to_epoch_days(year: i16, month: i8, day: i8) -> i32 {
     // Shift by s = 82 four-hundred-year cycles so Y and N are strictly positive without wrapping.
     let k: i64 = 12_699_422i64
@@ -319,24 +326,25 @@ pub fn date_to_epoch_days(year: i16, month: i8, day: i8) -> i32 {
     let d: i64 = day.to_i64() - 1i64
     let c: i64 = y / 100i64
 
-    let y_star: i64 = (1461i64 * y) / 4i64 - c + c / 4i64
-    let m_star: i64 = (979i64 * m - 2919i64) / 32i64
+    let y_star: i64 = ((1461i64 * y) >> 2i64) - c + (c >> 2i64)
+    let m_star: i64 = (979i64 * m - 2919i64) >> 5i64
     let n: i64 = y_star + m_star + d
     (n - k).to_i32()
 }
 
 /// Internal unchecked O(1) Neri-Schneider inverse from epoch days (`EPOCH_DAY_MIN..=EPOCH_DAY_MAX`) to `(year, month, day)`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn epoch_days_to_ymd_unchecked(days: i32) -> (i16, i8, i8) {
     let k: i64 = 12_699_422i64
     let l: i64 = 32_800i64
     let n: u64 = (days.to_i64() + k).to_u64()
 
-    let n1: u64 = 4u64 * n + 3u64
+    let n1: u64 = (n << 2u64) + 3u64
     let c: u64 = n1 / 146_097u64
-    let nc: u64 = (n1 % 146_097u64) / 4u64
+    let nc: u64 = (n1 % 146_097u64) >> 2u64
 
-    let n2: u64 = 4u64 * nc + 3u64
+    let n2: u64 = (nc << 2u64) + 3u64
     let p2: u64 = 2_939_745u64 * n2
     let z: u64 = p2 >> 32u64
     let ny: u64 = ((p2 & 0xffff_ffffu64) / 2_939_745u64) >> 2u64
@@ -453,19 +461,31 @@ pub fn ISOWeekDate.new(year: i16, week: i8, weekday: Weekday) -> ISOWeekDate fai
 
 /// Infallibly convert a valid proleptic Gregorian `Date` into its `ISOWeekDate`.
 @inline
+@overflow(wrap)
 pub fn ISOWeekDate.from_date(d: Date) -> ISOWeekDate {
-    let doy: i16 = day_of_year(d.year, d.month, d.day)
-    let wd: Weekday = weekday_from_ymd(d.year, d.month, d.day)
-    let wd_one: i16 = wd.to_monday_one_offset().to_i16()
-    let thursday: i16 = doy + 4i16 - wd_one
-    let week: i8 = ((thursday + 6i16) / 7i16).to_i8()
-    if week >= 1i8 && week <= 52i8 {
-        ISOWeekDate { year: d.year, week, weekday: wd }
-    } else if week == 0i8 {
+    let leap: bool = is_leap_year(d.year)
+    let m_idx: u64 = d.month.to_u64()
+    let doy: i32 = (if leap { CUM_DAYS_LEAP[m_idx] } else { CUM_DAYS_NO_LEAP[m_idx] }).to_i32() + d.day.to_i32()
+    let ep: i32 = date_to_epoch_days(d.year, d.month, d.day)
+    let mon0: i32 = rem_euclid_i32(ep + 3i32, 7i32)
+    let wd: Weekday = weekday_from_mon0(mon0)
+    // Thursday of this week has ordinal `doy + 3 - mon0`; week = (thursday + 6) / 7 = (doy + 9 - mon0) / 7.
+    let week: i32 = (doy + 9i32 - mon0) / 7i32
+    if week >= 1i32 && week <= 52i32 {
+        return ISOWeekDate { year: d.year, week: week.to_i8(), weekday: wd }
+    }
+    if week == 0i32 {
         let prev_year: i16 = d.year - 1i16
-        ISOWeekDate { year: prev_year, week: weeks_in_year(prev_year), weekday: wd }
-    } else if is_long_iso_week_year(d.year) {
-        ISOWeekDate { year: d.year, week, weekday: wd }
+        // Dec 31 of prev_year is `(ep - doy)` => mon0 = rem_euclid(ep - doy + 3, 7)
+        let prev_dec31_mon0: i32 = rem_euclid_i32(ep - doy + 3i32, 7i32)
+        let prev_long: bool = prev_dec31_mon0 == 3i32 || (prev_dec31_mon0 == 4i32 && is_leap_year(prev_year))
+        return ISOWeekDate { year: prev_year, week: if prev_long { 53i8 } else { 52i8 }, weekday: wd }
+    }
+    // week == 53: Dec 31 of d.year is `(ep + (diy - doy))` => mon0 = (mon0 + diy - doy) % 7
+    let diy: i32 = if leap { 366i32 } else { 365i32 }
+    let dec31_mon0: i32 = (mon0 + (diy - doy)) % 7i32
+    if dec31_mon0 == 3i32 || (leap && dec31_mon0 == 4i32) {
+        ISOWeekDate { year: d.year, week: 53i8, weekday: wd }
     } else {
         ISOWeekDate { year: d.year + 1i16, week: 1i8, weekday: wd }
     }
