@@ -1,0 +1,32 @@
+# jiff (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) ISO 8601 / RFC 9557 IXDTF civil datetime, timestamp, Span, friendly duration, calendar arithmetic, and rounding engine
+
+- Version: v0.2.0
+- Package name: jiff
+- Install: `blood pkg add github:Blood-Libs/jiff@v0.2.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/jiff
+- Docs: https://blood-libs.github.io/jiff/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.067 ms vs Rust 0.092 ms (1.37x Rust/Blood)
+- WASM32: Blood 0.091 ms vs Rust 0.166 ms
+- Native ELF: Blood 195.2 KiB vs Rust 572.9 KiB (-66%)
+- Peak RSS: Blood 1600 KiB vs Rust 2240 KiB (-29%)
+
+## Modules (11 source files, 9285 LOC, 22 pub fn)
+- `calendar.blood` (559 LOC, 10 pub fn, 33 pub types)
+- `civil.blood` (961 LOC, 0 pub fn, 11 pub types)
+- `error.blood` (198 LOC, 0 pub fn, 5 pub types)
+- `friendly.blood` (1044 LOC, 0 pub fn, 4 pub types)
+- `iso8601.blood` (2016 LOC, 3 pub fn, 2 pub types)
+- `math128.blood` (251 LOC, 0 pub fn, 0 pub types)
+- `offset.blood` (123 LOC, 0 pub fn, 6 pub types)
+- `round.blood` (522 LOC, 0 pub fn, 4 pub types)
+- `span.blood` (654 LOC, 0 pub fn, 13 pub types)
+- `strptime.blood` (1458 LOC, 9 pub fn, 2 pub types)
+- `timestamp.blood` (544 LOC, 0 pub fn, 14 pub types)
